@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     upload_chunk_threshold: int = 50 * 1024 * 1024
     # 回收站保留天数
     recycle_retention_days: int = 7
+    # 备份保留天数（app/scripts/backup.py 轮转用）
+    backup_retention_days: int = 14
 
     # ---- 加工 ----
     # 单个 job 的工作线程数上限

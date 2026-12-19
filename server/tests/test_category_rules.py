@@ -115,10 +115,10 @@ class TestMergeInjection:
         assert [c.name for c in draft.categories] == ["默认章"]
 
 
-def _create_graph_project(client, auth) -> str:
-    """建一个图谱项目（HTTP）。"""
+def _create_graph_project(client, auth, name: str = "图谱") -> str:
+    """建一个图谱项目（HTTP）。同一用例里建第二个必须换名（项目名唯一）。"""
     return client.post(
-        "/api/v1/projects", headers=auth, json={"name": "图谱", "type": "graph"}
+        "/api/v1/projects", headers=auth, json={"name": name, "type": "graph"}
     ).json()["id"]
 
 
@@ -350,7 +350,7 @@ class TestNodeCategorySync:
 
     def test_reject_cross_project_category(self, client, auth, engine):
         self._seed(client, auth, engine)
-        other = _create_graph_project(client, auth)
+        other = _create_graph_project(client, auth, "图谱二")
         with S(engine) as s:
             cat = Category(id="cat-other", project_id=other, name="丙", sort_order=0)
             s.add(cat)

@@ -31,6 +31,7 @@ from app.db.models import (
     Category,
     CategoryRule,
     Edge,
+    File,
     Flashcard,
     Job,
     Node,
@@ -343,6 +344,12 @@ def get_graph(project_id: str, db: Session = Depends(get_db)) -> dict:
         q.node_id: q
         for q in db.scalars(select(CardQuote).where(CardQuote.node_id.in_([n.id for n in nodes])))
     }
+    file_names = {
+        f.id: f.orig_name
+        for f in db.scalars(
+            select(File).where(File.id.in_({q.file_id for q in quotes.values() if q.file_id}))
+        )
+    }
     edges = list(db.scalars(select(Edge).where(Edge.project_id == project_id)))
 
     nodes_out = []
@@ -360,7 +367,13 @@ def get_graph(project_id: str, db: Session = Depends(get_db)) -> dict:
                 "mastery": n.mastery,
                 "created_at": str(n.created_at),
                 "updated_at": str(n.updated_at),
-                "quote": {"text": q.quote_text if q else None, "page": q.page if q else None},
+                "quote": {
+                    "text": q.quote_text if q else None,
+                    "page": q.page if q else None,
+                    "para": q.para if q else None,
+                    "file_id": q.file_id if q else None,
+                    "file_name": file_names.get(q.file_id) if q and q.file_id else None,
+                },
             }
         )
     return {

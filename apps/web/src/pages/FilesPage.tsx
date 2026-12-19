@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, Card, Empty, Popconfirm, Progress, Select, Tag } from "antd";
+import { Button, Card, Empty, Popconfirm, Progress, Select, Switch, Tag } from "antd";
 import {
   CloudUploadOutlined,
   DeleteOutlined,
   FileTextOutlined,
   ThunderboltOutlined,
+  UndoOutlined,
 } from "@ant-design/icons";
 import dayjs from "dayjs";
 import type { FileOut } from "@strayt/api-client";
@@ -29,16 +30,17 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
   const { snapshot, domain, lastError, clearError } = useApp();
   const [projectId, setProjectId] = useState<string | null>(null);
   const [files, setFiles] = useState<FileOut[] | null>(null);
+  const [trash, setTrash] = useState(false);
   const [jobs, setJobs] = useState<Record<string, UploadJob>>({});
   const [inputRef, setInputRef] = useState<HTMLInputElement | null>(null);
 
   const projects = useMemo(() => [...(snapshot?.projects ?? [])], [snapshot]);
 
   const loadFiles = useCallback(
-    async (pid: string) => {
+    async (pid: string, includeDeleted = false) => {
       if (!domain) return;
       try {
-        setFiles(await domain.listFiles(pid));
+        setFiles(await domain.listFiles(pid, includeDeleted));
       } catch (err) {
         void err;
       }
@@ -47,9 +49,9 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
   );
 
   useEffect(() => {
-    if (projectId) void loadFiles(projectId);
+    if (projectId) void loadFiles(projectId, trash);
     else setFiles(null);
-  }, [projectId, loadFiles]);
+  }, [projectId, trash, loadFiles]);
 
   if (!domain) return null;
 
@@ -77,7 +79,17 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
     clearError();
     try {
       await domain.deleteFile(fid);
-      if (projectId) await loadFiles(projectId);
+      if (projectId) await loadFiles(projectId, trash);
+    } catch (err) {
+      void err;
+    }
+  };
+
+  const restore = async (fid: string) => {
+    clearError();
+    try {
+      await domain.restoreFile(fid);
+      if (projectId) await loadFiles(projectId, trash);
     } catch (err) {
       void err;
     }
@@ -89,7 +101,7 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
     <div>
       <div className="strayt-row" style={{ justifyContent: "space-between" }}>
         <h3 style={{ margin: 0 }}>资料上传</h3>
-        <span className="strayt-muted">支持 pdf / docx / txt / md，≤50MB 直传，更大自动分块续传</span>
+        <span className="strayt-muted">支持 pdf / docx / txt / md / png / jpg / webp / gif / bmp，≤50MB 直传，更大自动分块续传</span>
       </div>
 
       <Card size="small" style={{ marginTop: "var(--tok-spaceMd-px)" }}>
@@ -114,7 +126,7 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
             type="file"
             multiple
             hidden
-            accept=".pdf,.docx,.txt,.md"
+            accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif,.bmp"
             onChange={(e) => {
               const list = e.target.files;
               void pickFiles(list);
@@ -154,9 +166,19 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
         title="项目资料"
         style={{ marginTop: "var(--tok-spaceMd-px)" }}
         extra={
-          <Button size="small" type="primary" icon={<ThunderboltOutlined />} onClick={() => onOpenJobs(projectId ?? undefined)}>
-            去加工
-          </Button>
+          <span className="strayt-row">
+            <span className="strayt-muted">回收站</span>
+            <Switch size="small" checked={trash} onChange={setTrash} />
+            <Button
+              size="small"
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              disabled={trash}
+              onClick={() => onOpenJobs(projectId ?? undefined)}
+            >
+              去加工
+            </Button>
+          </span>
         }
       >
         {lastError ? <p className="strayt-muted">{lastError}</p> : null}
@@ -165,7 +187,10 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
         ) : files === null ? (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该项目还没有资料" />
         ) : files.length === 0 ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该项目还没有资料" />
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={trash ? "回收站是空的" : "该项目还没有资料"}
+          />
         ) : (
           files.map((f) => (
             <div key={f.id} className="strayt-row" style={{ justifyContent: "space-between", width: "100%" }}>
@@ -173,14 +198,31 @@ export function FilesPage({ onOpenJobs }: { onOpenJobs: (projectId?: string) => 
                 <FileTextOutlined />
                 <span>{f.orig_name}</span>
                 <span className="strayt-muted">
-                  {fmtBytes(f.size)} · {f.parse_channel}
+                  {fmtBytes(f.size)} · {f.parse_channel === "vision" ? "视觉" : "文本"}
                   {f.page_count != null ? ` · ${f.page_count} 页` : ""}
                 </span>
                 <span className="strayt-muted">{dayjs(f.uploaded_at).format("YYYY-MM-DD HH:mm")}</span>
+                {trash && f.deleted_at ? (
+                  <Tag>删于 {dayjs(f.deleted_at).format("YYYY-MM-DD HH:mm")}</Tag>
+                ) : null}
               </span>
-              <Popconfirm title="删除资料？" description="文件移入服务端回收站，可后续恢复。" onConfirm={() => void remove(f.id)}>
-                <Button size="small" danger icon={<DeleteOutlined />} disabled={running} />
-              </Popconfirm>
+              {trash ? (
+                <Popconfirm
+                  title="恢复这份资料？"
+                  description="文件会从服务端回收站搬回项目。"
+                  onConfirm={() => void restore(f.id)}
+                >
+                  <Button size="small" icon={<UndoOutlined />} />
+                </Popconfirm>
+              ) : (
+                <Popconfirm
+                  title="删除资料？"
+                  description="文件移入服务端回收站，可后续恢复。"
+                  onConfirm={() => void remove(f.id)}
+                >
+                  <Button size="small" danger icon={<DeleteOutlined />} disabled={running} />
+                </Popconfirm>
+              )}
             </div>
           ))
         )}

@@ -29,6 +29,7 @@ from app.llm.base import (
     BudgetExceeded,
     ChatMessage,
     ChatResult,
+    ImagePart,
     LLMError,
     LLMProvider,
     Usage,
@@ -49,6 +50,9 @@ MAX_REASON_CHARS = 200
 MAX_PARAGRAPHS_PER_PROMPT = 120
 #: 报解析错时重试几次（第二次会把上次的错误一起告诉模型）
 MAX_RETRIES = 1
+#: 视觉调用前的粗估：一张 2000px 以内的图片约按 1.2k prompt token 计。
+#: 只用于 F8 预算熔断，真实用量以服务商返回的 ``usage`` 为准。
+IMAGE_TOKEN_ESTIMATE = 1200
 
 _SYSTEM = """你是知识图谱抽取器。用户给你某学习材料的一篇正文（中文为主），\
 你的唯一任务是从这篇正文里抽取知识点，并建立知识点之间的关联。
@@ -88,6 +92,43 @@ knowledge_points 等别的名字，不要增删顶层键）：
 注释、尾随逗号，不要任何解释、前言或代码块以外的文字。"""
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.S)
+
+_SYSTEM_VISION = """你是知识图谱抽取器。用户给你一张学习资料图片（可能是思维导图、\
+讲义截图、扫描页或手写笔记）。请先识别图片中的文字与层级结构，再从**图片里实际\
+存在的内容**抽取知识点并建立关联。
+
+只输出一个 JSON 对象，**顶层键名必须恰好是 categories 和 nodes**（不要改成 \
+knowledge_points 等别的名字，不要增删顶层键）：
+
+{
+  "categories": ["本图的主主题"],
+  "nodes": [
+    {
+      "name": "知识点名",
+      "category_index": 0,
+      "weight": 2,
+      "summary": "用 1~2 句概括，仅基于图片内容",
+      "quote": "图片中支撑该知识点的原文（逐字抄录，含标点）",
+      "links": [{"index": 1, "reason": "为什么与第 1 个知识点相关（来自图片中的连线/层级）"}]
+    }
+  ]
+}
+
+硬性要求：
+1. 只使用图片里能看清的内容。看不清、被裁切或无法辨认的部分不要猜；\
+宁可少抽几个知识点，也不要编造。
+2. 每个知识点：
+   - name：知识点名，8~20 个字，要有信息量（不要长句、不要带标题编号）；
+   - category_index：所属一级分类在本图 categories 列表中的下标（从 0 起）；
+   - weight：重要度 1~3，3 最重要，图中中心/主干节点给高重要度；
+   - summary：1~2 句概括，必须仅基于图片内容；
+   - quote：图片里支撑这个知识点的原句，逐字抄录（包括标点），不要改写或翻译；
+   - links：与这个知识点相关的其他知识点，用 index 指本列表里的其他知识点，\
+优先沿图中的连线/从属关系建立；每一条给一句依据。
+3. categories：一张图通常 1 个分类（图的中心主题）；只有图中确实有清晰并列\
+主题时才给多个。数组内名称必须唯一。
+4. JSON 字符串里的英文半角双引号必须转义成 \\"；不要写注释、尾随逗号，\
+不要任何解释、前言或代码块以外的文字。"""
 
 
 class _Spend:
@@ -223,12 +264,47 @@ class GraphExtractor:
         data = parse_json(raw.text)
         return _validate(data, title=title, loc_page=loc_page, source=text, usage=spent.to_usage())
 
+    async def extract_image_async(
+        self, image: bytes, *, mime: str, title: str, loc_page: int = 0
+    ) -> GraphUnit:
+        """从一张图片抽取知识点（视觉通道）。
+
+        图片没有可核对的文本层，所以 ``_validate`` 的「引文必须能在原文里找到」
+        这一步跳过 —— 引文是模型 OCR 出来的，拿图片字节没法做逐字比对。但引文
+        仍要求非空，否则无法给出处。
+        """
+        if not image:
+            raise GraphError("empty_image", f"图片为空：{title}")
+        prompt = _build_image_prompt(title)
+        self._check_budget(prompt, extra_prompt_tokens=IMAGE_TOKEN_ESTIMATE)
+        spent = _Spend()
+        raw = await self._ask_model(
+            prompt,
+            spent,
+            image=ImagePart(data=image, mime=mime),
+            system=_SYSTEM_VISION,
+        )
+        data = parse_json(raw.text)
+        return _validate(data, title=title, loc_page=loc_page, source=None, usage=spent.to_usage())
+
     # -- 调用与重试 -------------------------------------------------------
-    async def _ask_model(self, prompt: str, spent: _Spend) -> ChatResult:
+    async def _ask_model(
+        self,
+        prompt: str,
+        spent: _Spend,
+        *,
+        image: ImagePart | None = None,
+        system: str = _SYSTEM,
+    ) -> ChatResult:
         last_error: str | None = None
         last_text: str | None = None
         for attempt in range(self.max_retries + 1):
-            msgs = [ChatMessage.system(_SYSTEM), ChatMessage.user(prompt)]
+            first = (
+                ChatMessage.vision(prompt, [image])
+                if image is not None
+                else ChatMessage.user(prompt)
+            )
+            msgs = [ChatMessage.system(system), first]
             # 重问时把**上一次的原始输出**作为 assistant 轮回填，模型才知道自己错在哪。
             # 只给错误文字、不给它上次写了什么，模型会原样再错一遍（真机上复现过：
             # 材料里的英文半角引号没转义，重试两次都在同一位炸）。
@@ -244,7 +320,11 @@ class GraphExtractor:
                     hint = f"上一次调用失败（{last_error}），请重试，只输出 JSON 对象。"
                 msgs.append(ChatMessage.user(hint))
             try:
-                res = await self.provider.chat(msgs)
+                res = (
+                    await self.provider.chat_vision(msgs)
+                    if image is not None
+                    else await self.provider.chat(msgs)
+                )
             except LLMError as exc:
                 transient = exc.kind in ("rate_limited", "provider_error", "network")
                 if transient and attempt < self.max_retries:
@@ -265,11 +345,11 @@ class GraphExtractor:
             return res
         raise GraphError("llm_failed", f"重试 {self.max_retries} 次仍失败：{last_error}")
 
-    def _check_budget(self, prompt: str) -> None:
+    def _check_budget(self, prompt: str, *, extra_prompt_tokens: int = 0) -> None:
         """F8：超预估上限就中断，不烧额度。"""
         if self.budget_cny <= 0:
             return
-        est = estimate_tokens_messages(prompt, expected_output_chars=2000)
+        est = estimate_tokens_messages(prompt, expected_output_chars=2000) + extra_prompt_tokens
         est_cost = estimate_cost(self.provider.name, self.provider.model, est, max(1, 2000 // 2))
         if est_cost.total_cny > self.budget_cny:
             raise BudgetExceeded(
@@ -288,6 +368,10 @@ def _build_prompt(title: str, paragraphs: list[str]) -> str:
         paragraphs = paragraphs[:MAX_PARAGRAPHS_PER_PROMPT]
     lines = "\n".join(f"[{i}] {p}" for i, p in enumerate(paragraphs))
     return f"标题：{title}\n\n正文（共 {len(paragraphs)} 段）：\n{lines}"
+
+
+def _build_image_prompt(title: str) -> str:
+    return f"标题：{title}\n\n请阅读附图，识别其中的文字与层级结构，按系统要求抽取知识点。"
 
 
 #: 中文引号、全角标点、空格都归一化，做引文核对时用；折叠空白是第一步，
@@ -319,11 +403,14 @@ def _fold_all(s: str) -> str:
     return _fold_ws(s).translate(_PUNCT)
 
 
-def _validate(data: dict, *, title: str, loc_page: int, source: str, usage: Usage) -> GraphUnit:
+def _validate(
+    data: dict, *, title: str, loc_page: int, source: str | None, usage: Usage
+) -> GraphUnit:
     """把模型 JSON 校验成 ``GraphUnit``。
 
     校验是**放映灯**：逐字引文必须能在原文里找到；找不到的节点丢弃并留告警。
-    默认标注、也允许返回 ``nodes`` 为空的解析上做。
+    ``source=None`` 表示视觉抽取（图片没有可核对的文本层），此时只要求引文
+    非空，不做逐字比对。
 
     返回节点数可能少于模型给的，也可能为 0 —— 上层（加工任务）据此走
     「节点全丢 → 本篇失败可续跑」。
@@ -372,7 +459,7 @@ def _validate(data: dict, *, title: str, loc_page: int, source: str, usage: Usag
         if not quote:
             dropped.append(f"#{raw_idx}「{name[:20]}」缺引文")
             continue
-        if not _in_source(quote, source):
+        if source is not None and not _in_source(quote, source):
             warnings.append(f"「{name[:20]}」的引文未能在原文中找到，已弃掉该节点")
             dropped.append(f"#{raw_idx} 引文对不上原文")
             continue

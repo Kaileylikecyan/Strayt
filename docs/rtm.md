@@ -26,7 +26,7 @@
 > 图谱服务端（抽取/合并/入库/接口）与网页端视图均已实现，**并已用真实 LLM 跑通
 > 「文本 → 抽取 → 草稿 → 确认入库」端到端**（文本桥接路径，见缺口 2）。
 
-## 测试分布（`server/tests/`，共 564 个测试）
+## 测试分布（`server/tests/`，共 606 个测试）
 
 > 数字取自 `uv run pytest --collect-only -q`，别手改 —— 改完跑一次刷新。
 
@@ -38,18 +38,20 @@
 | `test_api_jobs.py` | 26 | 任务 API、真实 RunManager 调度、孤儿任务回收 |
 | `test_auth.py` | 41 | 口令认证四层（哈希/签名/过期/HTTP）+ CORS origin 精确性 |
 | `test_category_rules.py` | 22 | F12 分类规则 CRUD、优先级语义、非法正则挡回 |
-| `test_export.py` | 3 | 全量快照导出（口令哈希必须被剔除） |
-| `test_files.py` | 7 | 上传与文件管理（含跨项目同内容去重） |
+| `test_export.py` | 7 | 全量快照导出（口令哈希被剔除）+ 导入整库还原/拒绝覆盖/拒绝新版本 |
+| `test_files.py` | 11 | 上传与文件管理（跨项目去重、删后重传复活、软删→恢复搬实体、图片上传标视觉通道） |
 | `test_jobs.py` | 58 | 任务引擎、checkpoint、取消、续跑 |
 | `test_llm.py` | 41 | 12 家 provider、牌价、自定义端点不可覆盖固定地址 |
 | `test_pairs_edit.py` | 12 | F18 拆分/合并、`loc_page` 继承、`seq` 稠密唯一 |
-| `test_parse.py` | 70 | ①~⑤ 解析管线 + 纯文本解析器（`.txt`/`.md`）与解析器分发 |
+| `test_parse.py` | 74 | ①~⑤ 解析管线 + 纯文本解析器（`.txt`/`.md`）+ 图片解析与 PDF 逐页光栅化 |
 | `test_persist.py` | 21 | ⑧ 入库、拒收、人工微调保护 |
-| `test_plans.py` | 6 | 计划读取聚合 |
-| `test_projects.py` | 5 | 项目 CRUD、目标 |
-| `test_settings_api.py` | 19 | Provider 契约、自定义端点边界、KV 不得改写口令哈希 |
+| `test_plans.py` | 9 | 计划读取聚合 + REST 建/改/删 |
+| `test_projects.py` | 10 | 项目 CRUD、目标、模型档案、同名唯一、删项目连带搬文件 |
+| `test_settings_api.py` | 22 | Provider 契约、自定义端点边界、模型档案视觉槽位校验、KV 不得改写口令哈希 |
 | `test_sync.py` | 11 | 弱同步批量重放、冲突裁决、`pair_key` 寻址、带时区 `client_ts` |
-| 图谱族（`test_graph_*.py`、`test_api_graph.py`、`test_api_mastery.py`、`test_api_flashcards.py`） | 88 | 抽取/合并/入库/掌握度/闪卡 |
+| `test_maintenance.py` | 4 | 回收站清理：只清超期实体/软删行/会话，项目硬删前补搬孤儿实体（含「图谱项目带节点」的多路径外键回归） |
+| `test_backup.py` | 2 | 备份轮转：只删超期目录，忽略 `.partial-` 与无关目录 |
+| 图谱族（`test_graph_*.py`、`test_api_graph.py`、`test_api_mastery.py`、`test_api_flashcards.py`） | 101 | 抽取/合并/入库/掌握度/闪卡，含图片与扫描件 PDF 的视觉单元、建任务时的视觉模型预检与缺席原因 |
 
 真实数据验证：
 - `server/var_test/quality_e2e.py`（⑥⑦，12 篇 / 634 对）、`server/var_test/job_e2e.py`（③④⑤⑥⑦⑧ + 任务引擎，6 场景）—— 进程内跑引擎。
@@ -82,7 +84,7 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
 
 | ID | 需求 | 状态 | 实现 | 测试 |
 |---|---|---|---|---|
-| F4 | 创建/删除/重命名项目，选类型 | ✅ | `app/api/routers/projects.py`；类型创建后不可改；删除级联 | `test_projects.py` |
+| F4 | 创建/删除/重命名项目，选类型 | ✅ | `app/api/routers/projects.py`；类型创建后不可改；项目名在活项目内唯一（软删后可重用同名，不加 DB 唯一索引）；删除把项目内资料一并搬进回收站，恢复时一并搬回 | `test_projects.py` |
 | F5 | 项目列表：类型图标、最近学习、进度概览 | ✅ | `GET /projects` 概览字段；客户端 `apps/web` Projects 卡片：类型图标 `ProjectTypeTag`、篇目进度、**最近学习**（`dayjs` 相对时间，取已学篇目最新 `updated_at`）、创建日期；建项时可选背诵/图谱类型 | `test_projects.py`；web 冒烟已验 |
 
 ## 6.3 设置中心
@@ -97,8 +99,8 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
 
 | ID | 需求 | 状态 | 实现 | 测试 |
 |---|---|---|---|---|
-| F9 | 上传文件/文件夹、分块续传、通道标注 | ✅ | `app/api/routers/files.py` + `upload_sessions` 四端点；SHA-256 指纹去重（**按项目**去重，见 ADR-0007）；原始文件存服务端磁盘。客户端 `apps/web` `upload.ts` + FilesPage：≤50MB 直传、较大文件浏览器端算 SHA-256 后分块上传并跳过已传块、进度回调、通道标注展示 | `test_files.py`（7 用例，含跨项目同内容）；`scripts/smoke_http.py` |
-| F10 | 上传管理、删除文件（级联提示） | ✅ | `GET/DELETE /files`、`GET /files/{id}/raw`；客户端 FilesPage 文件列表（大小/通道/页数）与删除，删除前确认影响加工任务 | `test_files.py` |
+| F9 | 上传文件/文件夹、分块续传、通道标注 | ✅ | `app/api/routers/files.py` + `upload_sessions` 四端点；SHA-256 指纹去重（**按项目**去重，见 ADR-0007）；原始文件存服务端磁盘。客户端 `apps/web` `upload.ts` + FilesPage：≤50MB 直传、较大文件浏览器端算 SHA-256 后分块上传并跳过已传块、进度回调、通道标注展示 | `test_files.py`（10 用例，含跨项目同内容、删后重传复活）；`scripts/smoke_http.py` |
+| F10 | 上传管理、删除文件（级联提示） | ✅ | `GET/DELETE /files`、`GET /files/{id}/raw`、`POST /files/{id}/restore`；`GET /files?include_deleted=true` 回收站视图；删除时实体移入回收站并记 `files.recycle_path`，恢复按它搬回原位。客户端 FilesPage 文件列表（大小/通道/页数）、删除前确认、回收站开关与恢复按钮 | `test_files.py`、`test_projects.py` |
 
 ## 6.5 知识图谱型项目
 
@@ -108,10 +110,10 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
 
 | ID | 需求 | 状态 | 实现 | 测试 |
 |---|---|---|---|---|
-| F11 | 图谱加工：解析 → LLM 抽取 → 预览确认 → 入库 | 🟡 | **服务端已完成**：`app/graph/extract.py`（Agent 抽取）→ `merge.py`（跨篇合并）→ 草稿落 `jobs.results_json` → `POST /jobs/{id}/graph-confirm` 确认后 `persist.py` 原子入库（同事务擦除重建）；`GET /projects/{id}/graph` 全量取图；**客户端 `apps/web` GraphPage「图谱」tab**：最近成功 `graph_extract` 任务的草稿预览（删节点 / 调分类 / 改名 / 改概要）→ `graph-confirm` 提交 | `test_graph_extract.py`、`test_graph_merge.py`、`test_graph_persist.py`、`test_graph_jobs.py`、`test_api_graph.py`；真实 LLM 端到端见 `var_test/graph_image_e2e.py`（缺口 2） |
+| F11 | 图谱加工：解析 → LLM 抽取 → 预览确认 → 入库 | 🟡 | **服务端已完成**：`app/graph/extract.py`（Agent 抽取）→ `merge.py`（跨篇合并）→ 草稿落 `jobs.results_json` → `POST /jobs/{id}/graph-confirm` 确认后 `persist.py` 原子入库（同事务擦除重建）；`GET /projects/{id}/graph` 全量取图；**客户端 `apps/web` GraphPage「图谱」tab**：最近成功 `graph_extract` 任务的草稿预览（删节点 / 调分类 / 改名 / 改概要）→ `graph-confirm` 提交。**视觉通道**：图片（png/jpg/jpeg/webp/gif/bmp）一张一个单元；扫描件 PDF 由 `pypdfium2` 逐页光栅化，按 `GraphExtractor.extract_image_async` → `chat_vision` 抽取（文本模型与视觉模型在模型档案里分开绑） | `test_graph_extract.py`、`test_graph_merge.py`、`test_graph_persist.py`、`test_graph_jobs.py`、`test_api_graph.py`、`test_parse.py`（图片/光栅化）；文本桥接真实 LLM 端到端见 `var_test/graph_image_e2e.py`（缺口 2），图片/扫描件的真实视觉调用待真机验证 |
 | F12 | 一级分类（LLM 划分 / 自定义规则 / 手动调整） | ✅ | 抽取 prompt 内建分类划分 + `merge.py` 跨篇同名折叠；多余空分类自动修剪；**自定义规则**：`category_rules` 表 + 迁移，`app/graph/classify.py` 按「文件名 / 篇章标题 × 前缀 / 包含 / 正则」匹配，入库前（`jobs/graph.py::_finish` → `merge_units`）取**第一条命中**整篇归类，未命中保持 LLM 原判；CRUD `GET`/`PUT /projects/{id}/category-rules`（`PUT` 整表覆盖，**数组下标即优先级**，落库为 `priority` 列 —— 早期版本按随机 `id` 升序排，语义上是错的，见迁移 `d4f1a8b6c207`），入口拒空白 pattern / 非法正则；**手动调整**：预览里 `apply_edits` 的 `reassign` 下拉 + 图谱视图**拖节点换列**（`node_category` 弱同步写实体，含跨项目分类挡回） | `test_category_rules.py`、`test_graph_merge.py`、`scripts/smoke_http.py --graph` |
-| F13 | 图谱视图（分区着色、搜索高亮、掌握度三色） | 🟡 | 数据（节点/边/掌握度）随 `GET /projects/{id}/graph` 返回；客户端 `apps/web` GraphPage：按一级分类分列、列头/SVG 元素取 `categoryCssVar` 调色板、搜索高亮（`focusOutline`）、掌握度三色描边 + 左侧色条（`masteryNo/Mid/Yes` token）、点击节点抽屉看概要/出处/改掌握度 | — |
-| F14 | 知识卡片（概要 + 摘录 + 出处回看） | 🟡 | 卡片数据（`summary`/`quote` 含 `file_id`+`loc_page`+`para`）已随 graph API 返回；**卡片渲染与出处回看（二期）为客户端**（节点抽屉已展示概要 + 摘录 + 页码） | `test_graph_persist.py` |
+| F13 | 图谱视图（分区着色、搜索高亮、掌握度三色） | ✅ | 节点/边/掌握度随 `GET /projects/{id}/graph` 返回；客户端 `apps/web` GraphPage：按一级分类分列、列头/SVG 元素取 `categoryCssVar` 调色板、搜索高亮（`focusOutline`）、掌握度三色描边 + 左侧色条（`masteryNo/Mid/Yes` token）、点击节点抽屉看概要/出处/改掌握度 | `test_api_graph.py` |
+| F14 | 知识卡片（概要 + 摘录 + 出处回看） | ✅ | 卡片数据（`summary`/`quote` 含 `file_id`/`page`/`para`）随 graph API 返回（`quote` 另带 `file_name`，由服务端按 `card_quotes.file_id` 补查，客户端不用再拉文件表）；节点抽屉的「出处：文件名 · 第 N 页」是可点击链接：`downloadFileRaw` 拉原文件 → blob URL + `#page=N`（库中 0 起页号 +1，Chromium/WebView2 内置 PDF 查看器认这个片段）→ 60s 后 revoke。**精度为一期**：图谱按文件/分节整块抽取，`page` 多为篇起始页，只能定位到第一页；`para` 已落库留给二期细化。txt/md 无页码时只打开原文 | `test_graph_persist.py`、`test_api_graph.py` |
 | F15 | 闪卡自测 | 🟡 | **服务端已完成**：`POST /projects/{id}/flashcards/generate`（确定性重建：正面=节点名，背面=概要/摘录，无答案跳过）、`GET /projects/{id}/flashcards?mastery=`、`POST /flashcards/{id}/result`（经 `app/graph/progress.py::next_mastery` 回写掌握度）；**客户端 `apps/web` GraphPage「闪卡」tab**：按掌握度筛选、重建卡组、翻面答题、对/错回传、一轮统计与再来一轮 | `test_api_flashcards.py`、`test_graph_progress.py` |
 | F16 | 掌握度统计 | 🟡 | **服务端已完成**：`nodes.mastery` 三态 `no/mid/yes`；`GET /projects/{id}/mastery-stats`（总体+分类聚合）、`PUT /nodes/{id}/mastery`、弱同步实体 `node_mastery`（写回 + LWW）；**客户端 `apps/web` GraphPage**：统计行（未掌握/掌握中/已掌握/掌握率）、节点抽屉改掌握度、分类进度条，三色取 token。**写路径走 `store.save()` 弱同步**：在线 `PUT /nodes/{id}/mastery` 直传，离线入 `node_mastery` 写队列 + LWW 重放（闪卡答题同样：在线走 `/flashcards/{id}/result` 权威推进，离线降级为客户端 `next_mastery` + `node_mastery` 队列） | `test_api_mastery.py`、`test_graph_progress.py`、`packages/sync-engine/tests/engine.test.ts`（`node_mastery` 离线入队/在线重放） |
 
@@ -119,7 +121,7 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
 
 | ID | 需求 | 状态 | 实现 | 测试 |
 |---|---|---|---|---|
-| F17 | 加工执行：解析 → 中英对齐 → 入库 | ✅ | `app/jobs/engine.py` 全链路；`POST /jobs`、`/resume`；后台调度见 ADR-0008（绑主 loop + 启动回收孤儿任务）；扫描件显式 `NotImplementedError`。客户端 `apps/web` JobsPage：按项目/类型建任务、2.5s 轮询进度、取消、失败/中断续跑、显示加工单元与失败单元 | `test_jobs.py`、`test_api_jobs.py`、**`var_test/job_e2e.py`**、`scripts/smoke_http.py` |
+| F17 | 加工执行：解析 → 中英对齐 → 入库 | ✅ | `app/jobs/engine.py` 全链路；`POST /jobs`、`/resume`；后台调度见 ADR-0008（绑主 loop + 启动回收孤儿任务）。背诵项目需要中英文本层：图片/扫描件会明确报 `vision_not_supported`（视觉单元只服务图谱抽取）。客户端 `apps/web` JobsPage：按项目/类型建任务、2.5s 轮询进度、取消、失败/中断续跑、显示加工单元与失败单元 | `test_jobs.py`、`test_api_jobs.py`、**`var_test/job_e2e.py`**、`scripts/smoke_http.py` |
 | F18 | 中英对齐双通道 + 手动微调 | ✅ | 通道 A `app/align/llm.py`、通道 B `app/align/regular.py`，自动选择已接；**写入通道**：弱同步 `pair_edit`，**按稳定 key `pair_key` 寻址**（客户端拿不到自增主键，服务端 `db.get` 落空时按 `pair_key` 兜底），可改 `zh`/`en`/`seq`，带 `manually_edited`；**拆分 / 合并**：`POST /pieces/{id}/pairs/split`（客户端算好两半，服务端换新 `pair_key` + 继承 `loc_page`）与 `/merge`（仅相邻，中文直拼英文空格连），两者都经 `_renumber_pairs` 把 `seq` 压回 0..n-1 稠密唯一；客户端 RecitePage 改句弹窗 + 复读确认 + **HTML5 拖拽排序** + 拆分/合并弹窗 | `test_align_llm.py`、`test_align.py`、`test_pairs_edit.py`、`test_sync.py::test_pair_edit_accepts_stable_pair_key`、`var_test/quality_e2e.py`、`scripts/smoke_http.py` |
 | F19 | 交错背诵舱：按句/按段粒度 + 三档模式 + 计时器 | ✅ | 全部实现，见 ADR-0012。服务端 `pairs.block_no`（原文版面块归属）+ `apps/web` RecitePage 三档（对照阅读 / 遮罩背诵[显示中文·显示英文·都不显示] / 逐句递进[带计时器]）+ 设置页计时默认时长。`last_pos` 仍记句序号，切粒度不毁进度 | `test_parse.py` / `test_jobs.py` / `test_persist.py` / `test_pairs_edit.py` / `apps/web/tests/reciteUnits.test.ts` |
 | F19.1 | 背诵单元粒度按句/按段（记篇目，可随时切） | ✅ | `pairs.block_no` 迁移 `c3e91a4b7d55` + 解析管线逐字符块表 + `attribute_blocks()` 归属（只在管线层做，通道内不碰）；粒度开关存客户端 localStorage 按篇目 id（不进弱同步）；`block_no` 缺失的旧篇目整体降级为按句并弹提示；`app/scripts/backfill_block_no.py` 可给旧数据纯机械回填（不碰 LLM） | 同上 |
@@ -132,16 +134,16 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
 | ID | 需求 | 状态 | 实现 | 测试 |
 |---|---|---|---|---|
 | F21 | 每项目独立进度存服务端 | ✅ | `pieces.recited`/`last_pos`、`nodes.mastery`；`POST /sync/batch` 重放 | `test_persist.py`、`test_sync.py` |
-| F22 | 学习路径闭环（目标 → 计划 → 待办 → 完成） | ✅ | `goals` / `plans` 表 + `sync` 的 `goal`/`plan` 写通道；**读取聚合已做**：`GET /plans`（阶段计划列表，逾期优先排序 + `days_until`/`overdue`）、`GET /plans/daily`（每日待办分桶）；客户端 `apps/web` CheckinPage「今天待办」完成按钮（`plan` 入队/直传）+ Shell `SyncBadge` | `test_projects.py`、`test_plans.py` |
+| F22 | 学习路径闭环（目标 → 计划 → 待办 → 完成） | ✅ | `goals` / `plans` 表；`POST/PATCH/DELETE /plans`（创建必须联网，`/sync/batch` 对不存在实体是 skipped）+ `GET /plans`（逾期优先排序 + `days_until`/`overdue`）+ `GET /plans/daily`（每日待办分桶）；`PUT /projects/{id}/goal`。客户端 `apps/web` Projects 卡片「考试目标」日期 + 倒计时、CheckinPage「阶段计划」新建/编辑/删除 + 「今天待办」完成按钮（离线入队） | `test_projects.py`、`test_plans.py` |
 | F23 | 打卡与热力图 | ✅ | `checkins` 表 + `PUT /checkins` + `GET /checkins/{day}`；客户端 `apps/web` CheckinPage（`checkin_items` kv 默认项 + 保存 + 连续天数 + `HeatCell` 30 天五档热力，颜色取 token） | `test_sync.py` |
-| F24 | 数据导出（JSON 快照） | ✅ | `GET /export/snapshot` 全量 JSON 快照：业务表 + 已软删项目 + 模型档案 + 密文 Key + 设置（令牌哈希），覆盖 F22 闭环与图谱表；客户端 `apps/web` 设置页「导出全量数据」按钮下载 JSON | `test_export.py` |
+| F24 | 数据导出（JSON 快照） | ✅ | `GET /export/snapshot` 全量 JSON 快照（业务表 + 已软删项目 + 模型档案 + 密文 Key + 设置，口令哈希剔除）；客户端设置页「导出全量数据」下载 JSON。**还原**：`python -m app.scripts.import_snapshot snapshot.json [--dry-run] [--force]` 整库覆盖导入（先清业务行、保住本机口令哈希），物理文件走 `backup.py` 的 `storage/` 拷回 | `test_export.py` |
 
 ## 6.8 本期不做
 
 | 事项 | 状态 |
 |---|---|
 | 账号体系 / 多用户、社交推荐、遥测、移动原生 App | 🚫 AGENTS.md §7 列为禁止事项 |
-| `vision` 扫描件 OCR 通道 | 🚫 一期显式 `NotImplementedError`（F9/F17 的扫描件路径） |
+| 背诵项目的视觉通道（图片/扫描件做中英对齐） | 🚫 对齐必须有中英文本层，短内容也无法从图里可靠还原双语；图谱项目已支持图片与扫描件 PDF |
 
 ---
 
@@ -234,8 +236,21 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
      错误一起告诉模型」，实际没做到 —— 死代码）。已改为：回传**真实解析错误** + 把上一次输出作为
      `assistant` 轮回填 + 提示词明确要求半角双引号转义。修后单跑原本唯一失败的那节，一次通过
      （10 节点 / ¥0.013）。
-   - **仍属未来**（本期不做，见 §6.8）：扫描件**视觉 OCR 通道**（`parse_channel="vision"` 仍 `NotImplementedError`）；
-     本次桥接的 OCR 在服务端之外（Windows 内置 OCR，质量一般），只解决「导图 → 文本」的输入问题。
+   - **视觉通道已接通**：原先 `parse_channel="vision"` 在 `build_plan` 里直接
+     `NotImplementedError`，原因是当时既没有 PDF 逐页光栅化，也没有把图片送进
+     `chat_vision` 的管线。现在 `app/parse/raster.py` 用 `pypdfium2` 逐页渲染、
+     `Pillow` 归一化图片，`build_plan` 为图片/扫描件生成视觉单元，
+     `GraphExtractor.extract_image_async` 走视觉模型；扫描件 PDF 在上传侧探测不到，
+     由 `scan_needs_vision` 自动切换通道。**背诵项目仍不接视觉**（需要中英文本层）。
+     图片/扫描件的真实视觉模型端到端尚未跑过（本机没有可用的视觉 Key），
+     目前由假 provider 的单测覆盖消息形状与失败分支。
+   - **「视觉模型未启用」不是开关没打开**：DeepSeek / MiniMax / 混元这几家的 API
+     没有视觉模型（注册表 `supports_vision=False`，`default_vision` 为空）。
+     只绑这类 Key 时，图片/扫描件确实抽不了 —— 必须再加一家支持视觉的服务商
+     （千问 / 智谱 / 豆包 / 月之暗面 / 硅基流动 / OpenAI / Anthropic / Gemini），
+     或在自建 OpenAI 兼容端点的「视觉模型」里手输本地模型名。现在保存档案时
+     会直接拒掉「非视觉厂商 + 模型留空」的组合，任务失败原因也会写明是哪家
+     没有视觉模型，不再只显示笼统的「未配置」。
 3. ~~F18 只做了一半~~ —— 已补齐：服务端 `POST /pieces/{id}/pairs/split` 与 `/merge`
    （F12/F18 本轮一起做的），客户端 RecitePage 拖拽排序 + 拆分/合并弹窗。
    桌面端因与网页端同源（见缺口 1）自动就有了这套 UI。
@@ -290,3 +305,39 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
     - **计时器是纯客户端会话态**，不落库；只有揭示完成才推进 `last_pos`。
     - 附带决策：「中文提示」并入「遮罩背诵」的提示语言选项（中文 / 英文 / 双语都遮）；
       遮罩揭示粒度跟随粒度设置（按段时整段一起揭示）。
+13. ~~回收站只进不出 + 没有备份脚本~~ —— **已补**（本轮）：
+    - **回收站清理**：`Storage.purge_recycle()` 早就写了但**没有调用点**，`recycle_retention_days`
+      等于没生效。现在 `app/maintenance.py::purge_expired` 把三件事串起来：回收站超期实体、
+      `deleted_at` 超期的 `files` 行（外键 CASCADE 连带 jobs/pieces/引文）、超期未完成的分块上传
+      会话与残留分片。调用点两处：`app.main.lifespan` 启动清一次 + 每 24 小时一次后台任务；
+      手动入口 `python -m app.scripts.purge_recycle [--dry-run] [--keep-days N]`。
+      顺带修掉一个**从没被执行过所以没暴露的 bug**：`purge_recycle` 拿 `fromtimestamp(tz=UTC)`
+      （aware）跟 `utcnow()`（naive）比较，一跑就 `TypeError`。
+    - **备份**：`python -m app.scripts.backup`（`--keep-days`、`--no-storage`）。产物是
+      `<data_dir>/backup/<时间戳>/{db.sql, storage/, manifest.json}`：`mysqldump --single-transaction`
+      全库 + 原始文件复制 + 行数/字节数清单，写完先落 `.partial-` 再改名，避免半个备份被轮转当成有效。
+      `mysqldump` 查找顺序 `--mysqldump` → `STRAYT_MYSQLDUMP` → `PATH` → 本机常见位置（免安装 ZIP
+      不在 PATH 里）；密码走 `MYSQL_PWD`，不进命令行。保留天数 `backup_retention_days`（默认 14）。
+    - **项目硬删**延后到这里，见下一条。
+
+14. ~~回收站只进不出~~ —— **已补**（本轮，第 2 批）：
+    - **文件恢复**：原 `DELETE /files/{id}` 只置 `deleted_at`，`to_recycle()` 的返回值被丢掉，
+      实体进了回收站却没人记得路径 → 没有恢复入口。新增 `files.recycle_path`（迁移
+      `e7b1c9d2f4a6`）记录回收站内相对路径，`POST /files/{id}/restore` 按它搬回内容寻址路径；
+      历史软删行该列为 NULL，退化为「按内容寻址路径探测实体」，探不到就 409 让用户重传，不猜。
+      `GET /files?include_deleted=true` 提供回收站列表；客户端 FilesPage 加「回收站」开关与恢复按钮。
+    - **项目删除搬文件**：`delete_project` 现在先把项目内活文件搬进回收站并置 `deleted_at`，
+      `restore_project` 一并搬回。`purge_expired` 在硬删项目行前，把历史「删项目没搬文件」留下的
+      活文件补搬进回收站（避免 ORM cascade 删行后变成磁盘孤儿）。
+    - **项目名唯一**：`create_project` / `rename_project` 查同名活项目 → 409；刻意不加 DB 唯一索引
+      （软删后要能重用同名），单用户场景应用层足够，代码注释写明竞态取舍。
+    - **导入**：`app/scripts/import_snapshot.py`，与 `backup.py` 成对使用；限制写在脚本 docstring
+      （口令哈希不入快照、Key 密文依赖 `server/.env`、磁盘实体要单独拷回）。
+    - **多路径外键陷阱**（删项目时踩到，`purge_expired` 已修）：`nodes` 同时挂在
+      `projects → nodes`（CASCADE）与 `projects → categories → nodes`（SET NULL）上，
+      一条 `DELETE FROM projects` 让 InnoDB 两条路径打架 → `1452 ... (nodes_ibfk_2)`，
+      整个清理事务回滚，**有图谱数据的过期项目永远清不掉**（`purge_safely` 只记日志，
+      所以静默）。修法是删项目行前先 `DELETE FROM nodes WHERE project_id = ?`，
+      `categories` 的 SET NULL 就没有作用对象。全库仅此一处非 CASCADE 外键与级联路径冲突
+      （另两处 SET NULL 在 `model_profiles → api_keys`，与项目删除无关）。
+      回归用例：`test_maintenance.py::test_purges_expired_project_with_graph_rows`。

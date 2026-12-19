@@ -13,11 +13,19 @@ export function isNetworkError(err: unknown): boolean {
 /** 绑定到具体 client 的域方法（client 始终是第一个参数）。 */
 export function bindDomain(client: StraytApiClient) {
   return {
-    listProjects: () => api.listProjects(client),
-    createProject: (body: { name: string; type: "graph" | "recite" }) => api.createProject(client, body),
+    listProjects: (includeDeleted = false) => api.listProjects(client, includeDeleted),
+    createProject: (body: {
+      name: string;
+      type: "graph" | "recite";
+      api_profile_id?: string | null;
+    }) => api.createProject(client, body),
     renameProject: (projectId: string, name: string) => api.renameProject(client, projectId, name),
     deleteProject: (projectId: string) => api.deleteProject(client, projectId),
+    restoreProject: (projectId: string) => api.restoreProject(client, projectId),
+    setProjectProfile: (projectId: string, apiProfileId: string | null) =>
+      api.setProjectProfile(client, projectId, apiProfileId),
     getGoal: (projectId: string) => api.getGoal(client, projectId),
+    putGoal: (projectId: string, examDate: string) => api.putGoal(client, projectId, examDate),
 
     listPieces: (projectId: string) => api.listPieces(client, projectId),
     listPairs: (projectId: string, pieceId: string, fromSeq = 0, limit = 500) =>
@@ -41,6 +49,9 @@ export function bindDomain(client: StraytApiClient) {
     getCheckin: (day: string) => api.getCheckin(client, day),
     putCheckin: (body: { date: string; items: string[] }) => api.putCheckin(client, body),
     listPlans: (projectId?: string) => api.listPlans(client, projectId),
+    createPlan: (body: api.PlanCreateIn) => api.createPlan(client, body),
+    updatePlan: (planId: string, body: api.PlanPatchIn) => api.updatePlan(client, planId, body),
+    deletePlan: (planId: string) => api.deletePlan(client, planId),
     dailyTodos: (day?: string) => api.dailyTodos(client, day),
 
     listApiKeys: () => api.listApiKeys(client),
@@ -61,10 +72,12 @@ export function bindDomain(client: StraytApiClient) {
     deleteProfile: (profileId: string) => api.deleteProfile(client, profileId),
     probeKey: (body: api.ApiKeyProbeIn) => api.probeKey(client, body),
 
-    listFiles: (projectId: string) => api.listFiles(client, projectId),
+    listFiles: (projectId: string, includeDeleted = false) =>
+      api.listFiles(client, projectId, includeDeleted),
     uploadFile: (projectId: string, file: Blob, filename: string) =>
       api.uploadFile(client, projectId, file, filename),
     deleteFile: (fileId: string) => api.deleteFile(client, fileId),
+    restoreFile: (fileId: string) => api.restoreFile(client, fileId),
     createUploadSession: (projectId: string, body: api.UploadSessionCreate) =>
       api.createUploadSession(client, projectId, body),
     getUploadSession: (sessionId: string) => api.getUploadSession(client, sessionId),

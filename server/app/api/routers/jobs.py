@@ -8,6 +8,8 @@ LLM 知识点抽取（结果存草稿，预览确认后才入库，见 ``app/api
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -52,9 +54,26 @@ def create_job(body: JobCreate, db: Session = Depends(get_db)) -> Job:
         raise conflict(ErrorCode.VALIDATION, "文件不属于该项目")
     if body.type == "graph_extract":
         try:
-            resolve_extractor(db, body.project_id)
+            bundle = resolve_extractor(db, body.project_id)
         except NoProviderError as exc:
             raise conflict(ErrorCode.VALIDATION, str(exc)) from exc
+        if file_row.parse_channel == "vision" and bundle.vision_extractor is None:
+            raise conflict(
+                ErrorCode.VALIDATION,
+                bundle.vision_error
+                or "该资料是图片/扫描件，需要视觉模型：请到「设置 → 模型档案」给项目"
+                "绑定的档案配置视觉 Key 与视觉模型",
+            )
+        # 上传侧只认扩展名，探测不到 PDF 有没有文本层。只绑了视觉模型的档案
+        # 也可能是「扫描件 PDF」这种合法输入，所以 PDF 不在建任务时拦，交给
+        # 引擎解析后再决定通道（没文本层就自动切视觉）；其它纯文本资料仍需
+        # 文本模型，提前拦住更省事。
+        is_pdf = PurePosixPath(file_row.orig_name).suffix.lower() == ".pdf"
+        if file_row.parse_channel == "text" and bundle.extractor is None and not is_pdf:
+            raise conflict(
+                ErrorCode.VALIDATION,
+                "项目绑定的模型档案没有文本模型：请到「设置 → 模型档案」补上文本 Key 与模型",
+            )
 
     job = Job(
         project_id=body.project_id,

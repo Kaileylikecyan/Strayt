@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from sqlalchemy import select
 
@@ -47,7 +48,9 @@ from app.jobs.engine import (
     build_plan,
 )
 from app.llm.base import LLMError, LLMProvider
-from app.llm.registry import build_provider
+from app.llm.registry import build_provider, get_spec
+from app.parse.base import ParseError
+from app.parse.raster import load_unit_image
 from app.persist import SaveOutcome
 
 log = logging.getLogger(__name__)
@@ -59,19 +62,90 @@ class NoProviderError(Exception):
 
 @dataclass
 class GraphExtractorBundle:
-    """抽取器 + 计价所需的 provider/model。"""
+    """抽取器 + 计价所需的 provider/model。
 
-    extractor: object
+    ``extractor`` 走文本通道；``vision_extractor`` 走视觉通道（图片 / 扫描件）。
+    两个能力位可以绑不同的 Key 与模型（``model_profiles.vision_provider_id``
+    与 ``vision_model``）。只绑了一个时，另一个为 ``None``，由单元执行时给出
+    可操作的失败原因。
+    """
+
+    extractor: object | None
     provider: str | None = None
     model: str | None = None
+    vision_extractor: object | None = None
+    vision_provider: str | None = None
+    vision_model: str | None = None
+    #: 某个能力位为什么缺席（例如「DeepSeek 没有视觉模型」）。空着只表示
+    #: 「没绑」，带着原因才能把 409 / 失败单元说清楚，而不是笼统的一句「没配置」。
+    text_error: str | None = None
+    vision_error: str | None = None
+
+    def for_unit(self, unit: Unit) -> GraphExtractorBundle:
+        """按单元选通道。视觉单元返回一个只带视觉能力位的临时 bundle。"""
+        if unit.image_path is None:
+            return self
+        return GraphExtractorBundle(
+            self.vision_extractor,
+            self.vision_provider,
+            self.vision_model,
+            vision_error=self.vision_error,
+        )
+
+
+def _build_provider(
+    db, key_id: str | None, model: str | None, *, vision: bool
+) -> tuple[LLMProvider, str] | None:
+    """从 API Key 造 provider。``vision=True`` 时模型名退回该家默认视觉模型。"""
+    if not key_id:
+        return None
+    key_row = db.get(ApiKey, key_id)
+    if key_row is None or not key_row.enabled:
+        return None
+    try:
+        spec = get_spec(key_row.provider)
+    except LLMError as exc:
+        raise NoProviderError(f"未知服务商 {key_row.provider}：{exc.detail}") from exc
+    m = (model or "").strip()
+    if vision and not m and not spec.supports_vision:
+        # 这条比「没填模型名」有用得多：用户手里只有 DeepSeek / MiniMax 这类
+        # 没有视觉模型的 Key 时，光让他「去填模型名」是死路 —— 填什么都不存在。
+        raise NoProviderError(
+            f"{spec.display_name} 没有视觉模型，图片与扫描件无法抽取。请到「设置 → API Key」"
+            "添加一家支持视觉的服务商（千问 / 智谱 / 豆包 / 月之暗面 / 硅基流动 / OpenAI / "
+            "Anthropic / Gemini），再到「设置 → 模型档案」把它设为视觉 Key；"
+            "如果用的是本地或自建端点，在「视觉模型」里手输模型名即可。"
+        )
+    if not m:
+        m = spec.default_vision if vision else spec.default_text
+    if not m:
+        raise NoProviderError(
+            f"模型档案未指定{'视觉' if vision else '文本'}模型，且 {spec.display_name} "
+            "没有默认模型；请到「设置 → 模型档案」手动填写模型名"
+        )
+    try:
+        provider = build_provider(
+            key_row.provider,
+            decrypt_secret(key_row.secret_enc),
+            m,
+            base_url=key_row.base_url,
+        )
+    except LLMError as exc:
+        # 建任务阶段就把配置错误翻成可读原因，别等任务开跑后 500。
+        raise NoProviderError(f"{spec.display_name} 构造失败：{exc.detail}") from exc
+    return provider, key_row.provider
 
 
 def resolve_extractor(db, project_id: str) -> GraphExtractorBundle:
-    """按项目绑定的模型档案构造抽取器。
+    """按项目绑定的模型档案构造文本 / 视觉两个抽取器。
 
     图谱加工**不能没有模型**（背诵可以降级为长度直配，抽取降不了级），
     所以这里是硬性抛出而不是静默降级 —— 缺配置要让用户看到原因去设置，
     而不是等任务跑完拿一张空图。
+
+    视觉能力位优先取 ``vision_provider_id`` / ``vision_model``；没单独绑时，
+    如果文本 Key 所属厂商支持视觉，就复用同一个 Key + 该家默认视觉模型。
+    这样只绑了文本 Key 的老档案在处理图片时也能直接用，不必重新建档案。
     """
     from app.graph.extract import GraphExtractor
 
@@ -80,20 +154,69 @@ def resolve_extractor(db, project_id: str) -> GraphExtractorBundle:
         raise NoProviderError("项目不存在，无法解析模型档案")
     profile_id = (project.api_profile_json or {}).get("model_profile_id")
     if not profile_id:
-        raise NoProviderError("项目未绑定模型档案，请先在设置里配置 LLM 档案")
+        raise NoProviderError(
+            "项目未绑定模型档案：请到「项目」页点该项目的「模型档案」按钮绑定"
+            "（还没有档案就先到「设置 → 模型档案」新建）"
+        )
     profile = db.get(ModelProfile, profile_id)
-    if profile is None or not profile.text_provider_id:
-        raise NoProviderError(f"模型档案 {profile_id} 不存在或未配置文本模型")
-    key_row = db.get(ApiKey, profile.text_provider_id)
-    if key_row is None or not key_row.enabled:
-        raise NoProviderError("模型档案绑定的 API Key 无效或已停用")
-    provider: LLMProvider = build_provider(
-        key_row.provider,
-        decrypt_secret(key_row.secret_enc),
-        profile.text_model,
-        base_url=key_row.base_url,
+    if profile is None:
+        raise NoProviderError(f"模型档案 {profile_id} 不存在")
+
+    text_provider: LLMProvider | None = None
+    text_name: str | None = None
+    text_error: NoProviderError | None = None
+    try:
+        built = _build_provider(db, profile.text_provider_id, profile.text_model, vision=False)
+        if built is not None:
+            text_provider, text_name = built
+    except NoProviderError as exc:
+        text_error = exc
+
+    vision_provider: LLMProvider | None = None
+    vision_name: str | None = None
+    vision_error: NoProviderError | None = None
+    try:
+        built = _build_provider(db, profile.vision_provider_id, profile.vision_model, vision=True)
+        if built is not None:
+            vision_provider, vision_name = built
+        elif text_name and get_spec(text_name).supports_vision:
+            # 没单独绑视觉 Key：复用文本 Key，模型退回该家默认视觉模型。
+            built = _build_provider(db, profile.text_provider_id, profile.vision_model, vision=True)
+            if built is not None:
+                vision_provider, vision_name = built
+    except NoProviderError as exc:
+        vision_error = exc
+
+    if vision_provider is None and vision_error is None:
+        # 既没单独绑视觉 Key，文本 Key 的厂商也不支持视觉：给一条能照着做的原因，
+        # 否则上层只能笼统地说「没配置视觉模型」。
+        who = get_spec(text_name).display_name if text_name else "当前厂商"
+        vision_error = NoProviderError(
+            f"{who} 不提供视觉模型，图片与扫描件无法抽取。请到「设置 → API Key」"
+            "添加一家支持视觉的服务商（千问 / 智谱 / 豆包 / 月之暗面 / 硅基流动 / OpenAI / "
+            "Anthropic / Gemini），再到「设置 → 模型档案」把它设为视觉 Key。"
+        )
+
+    if text_provider is None and text_error is None:
+        text_error = NoProviderError(
+            "模型档案没有绑定可用的文本模型，有文本层的资料无法抽取；"
+            "请到「设置 → 模型档案」补上文本 Key 与模型"
+        )
+
+    if text_provider is None and vision_provider is None:
+        detail = "；".join(str(e) for e in (text_error, vision_error) if e is not None)
+        raise NoProviderError(detail or "模型档案未配置可用的文本或视觉 Key")
+
+    return GraphExtractorBundle(
+        GraphExtractor(text_provider) if text_provider is not None else None,
+        text_name,
+        text_provider.model if text_provider is not None else None,
+        vision_extractor=GraphExtractor(vision_provider) if vision_provider is not None else None,
+        vision_provider=vision_name,
+        vision_model=vision_provider.model if vision_provider is not None else None,
+        text_error=str(text_error) if text_error is not None else None,
+        vision_error=str(vision_error) if vision_error is not None else None,
     )
-    return GraphExtractorBundle(GraphExtractor(provider), key_row.provider, provider.model)
 
 
 class GraphEngine:
@@ -200,35 +323,82 @@ class GraphEngine:
 
     # -- 单个单元 -------------------------------------------------------
     async def _run_unit(self, unit: Unit, bundle: GraphExtractorBundle, ledger: _Ledger) -> None:
-        text = unit.zh.strip() or unit.en.strip()
-        if not text:
+        active = bundle.for_unit(unit)
+        if active.extractor is None:
+            need = "视觉" if unit.image_path is not None else "文本"
+            reason = active.vision_error if unit.image_path is not None else active.text_error
             self._settle(
                 unit,
-                bundle,
+                active,
                 ledger,
-                UnitOutcome(
-                    outcome=str(SaveOutcome.REJECTED),
-                    reason="单侧为空",
-                    failure={
-                        "unit": unit.title,
-                        "reason": "empty_source",
-                        "retryable": False,
-                        "message": "该篇正文为空，没有可抽取的内容",
-                    },
+                self._failed(
+                    unit,
+                    f"未配置{need}模型",
+                    "vision_not_configured"
+                    if unit.image_path is not None
+                    else "text_not_configured",
+                    False,
+                    reason
+                    or f"该资料需要{need}模型：请到「设置 → 模型档案」给项目绑定的档案"
+                    f"配置{need} Key 与模型，再续跑本任务",
                 ),
             )
             return
-        try:
-            gu: GraphUnit = await asyncio.wait_for(
-                bundle.extractor.extract_async(
-                    text, title=unit.title, loc_page=unit.zh_page or unit.page
-                ),
-                timeout=UNIT_TIMEOUT,
+
+        if unit.image_path is not None:
+            try:
+                image, mime = await asyncio.to_thread(
+                    load_unit_image, Path(unit.image_path), unit.image_page
+                )
+            except (ParseError, OSError) as exc:
+                self._settle(
+                    unit,
+                    active,
+                    ledger,
+                    self._failed(
+                        unit,
+                        "读取图片失败",
+                        "bad_image",
+                        True,
+                        getattr(exc, "message", None) or str(exc),
+                    ),
+                )
+                return
+            coro = active.extractor.extract_image_async(
+                image,
+                mime=mime,
+                title=unit.title,
+                loc_page=unit.zh_page or unit.page,
             )
+        else:
+            text = unit.zh.strip() or unit.en.strip()
+            if not text:
+                self._settle(
+                    unit,
+                    active,
+                    ledger,
+                    UnitOutcome(
+                        outcome=str(SaveOutcome.REJECTED),
+                        reason="单侧为空",
+                        failure={
+                            "unit": unit.title,
+                            "reason": "empty_source",
+                            "retryable": False,
+                            "message": "该篇正文为空，没有可抽取的内容",
+                        },
+                    ),
+                )
+                return
+            coro = active.extractor.extract_async(
+                text, title=unit.title, loc_page=unit.zh_page or unit.page
+            )
+
+        try:
+            gu: GraphUnit = await asyncio.wait_for(coro, timeout=UNIT_TIMEOUT)
         except TimeoutError:
             self._settle(
                 unit,
-                bundle,
+                active,
                 ledger,
                 self._failed(
                     unit,
@@ -244,14 +414,14 @@ class GraphEngine:
             detail = getattr(exc, "detail", None) or getattr(exc, "message", None) or str(exc)
             retryable = kind in ("rate_limited", "provider_error", "network", "extract_timeout")
             self._settle(
-                unit, bundle, ledger, self._failed(unit, "抽取失败", kind, retryable, detail)
+                unit, active, ledger, self._failed(unit, "抽取失败", kind, retryable, detail)
             )
             return
 
         if not gu.nodes:
             self._settle(
                 unit,
-                bundle,
+                active,
                 ledger,
                 self._failed(
                     unit,
@@ -264,7 +434,7 @@ class GraphEngine:
             return
         self._settle(
             unit,
-            bundle,
+            active,
             ledger,
             UnitOutcome(
                 outcome=str(SaveOutcome.CREATED),

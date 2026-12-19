@@ -71,6 +71,8 @@ def _file(f: File) -> dict:
         "page_count": f.page_count,
         "uploaded_at": f.uploaded_at,
         "deleted_at": f.deleted_at,
+        # 软删文件在回收站里的相对路径。旧快照没有这个字段，导入按缺失处理即可。
+        "recycle_path": f.recycle_path,
     }
 
 

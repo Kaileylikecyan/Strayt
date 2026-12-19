@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -64,6 +64,25 @@ const BOTTOM = 48;
 
 function truncate(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+/** 出处回看：能内嵌预览的扩展名 → MIME。其余类型原样交给浏览器（多半是下载）。 */
+const SOURCE_MIME: Record<string, string> = {
+  pdf: "application/pdf",
+  txt: "text/plain;charset=utf-8",
+  md: "text/markdown;charset=utf-8",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+};
+
+function sourceMime(name: string | null): string | null {
+  if (!name) return null;
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  return SOURCE_MIME[ext] ?? null;
 }
 
 interface DraftNode {
@@ -613,15 +632,67 @@ function NodeDrawer({
   onClose: () => void;
   onMasteryChanged: () => void;
 }) {
-  const { save } = useApp();
+  const { save, domain } = useApp();
   const [mastery, setMastery] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [source, setSource] = useState<{ url: string; name: string; page: number | null } | null>(
+    null,
+  );
+  const sourceUrl = useRef<string | null>(null);
 
   useEffect(() => {
     setMastery(node?.mastery);
   }, [node?.id, node?.mastery]);
 
+  /** 抽屉卸载时释放 blob URL，别把整份 PDF 一直挂在内存里。 */
+  useEffect(
+    () => () => {
+      if (sourceUrl.current) URL.revokeObjectURL(sourceUrl.current);
+      sourceUrl.current = null;
+    },
+    [],
+  );
+
   if (!node) return null;
+
+  const quote = node.quote;
+  /** 第 N 页在库中是 0 起，PDF 查看器的 `#page=` 是 1 起。 */
+  const pageNo = quote?.page != null ? quote.page + 1 : null;
+
+  const releaseSource = () => {
+    if (sourceUrl.current) URL.revokeObjectURL(sourceUrl.current);
+    sourceUrl.current = null;
+  };
+
+  const openSource = async () => {
+    if (!domain || !quote?.file_id) return;
+    setOpening(true);
+    try {
+      const blob = await domain.downloadFileRaw(quote.file_id);
+      // 服务端按 application/octet-stream 返回（它是「下载」接口），浏览器拿到这种
+      // blob 只会存盘、不会渲染；按扩展名改写成可预览类型后 iframe 才能显示 PDF。
+      const mime = sourceMime(quote.file_name) ?? blob.type;
+      const typed = blob.type === mime ? blob : blob.slice(0, blob.size, mime);
+      releaseSource();
+      const url = URL.createObjectURL(typed);
+      sourceUrl.current = url;
+      setSource({
+        url: pageNo ? `${url}#page=${pageNo}` : url,
+        name: quote.file_name ?? "原始文件",
+        page: pageNo,
+      });
+    } catch (err) {
+      message.error(`打开原文失败：${(err as Error).message}`);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const closeSource = () => {
+    releaseSource();
+    setSource(null);
+  };
 
   const setM = async (m: string) => {
     if (m === mastery) return;
@@ -641,48 +712,86 @@ function NodeDrawer({
   };
 
   return (
-    <Drawer
-      open={!!node}
-      onClose={onClose}
-      width={360}
-      title={<span className="strayt-row"><ThunderboltOutlined /> {node.name}</span>}
-    >
-      {node.card_summary ? <p>{node.card_summary}</p> : null}
-      {node.quote?.text ? (
-        <blockquote className="strayt-muted" style={{ borderLeft: "var(--tok-lineWidth-px) solid var(--tok-chartEdge)", marginInline: 0, paddingLeft: "var(--tok-spaceSm-px)" }}>
-          {node.quote.text}
-          <div style={{ marginTop: "var(--tok-spaceXs-px)" }}>出处：第 {node.quote.page ?? "?"} 页</div>
-        </blockquote>
-      ) : null}
-      <div style={{ marginTop: "var(--tok-spaceMd-px)" }}>
-        <div className="strayt-muted" style={{ marginBottom: "var(--tok-spaceSm-px)" }}>掌握度（F16，离线也走弱同步）</div>
-        <Segmented
-          value={mastery}
-          onChange={(v) => void setM(String(v))}
-          disabled={saving}
-          options={MASTERY_ORDER.map((m) => ({ value: m, label: MASTERY_LABEL[m] }))}
-        />
-      </div>
-      {stats ? (
-        <div className="strayt-muted" style={{ marginTop: "var(--tok-spaceLg-px)" }}>
-          {stats.by_category
-            .filter((c) => c.total > 0)
-            .map((c) => (
-              <div key={c.category_id ?? "none"} style={{ marginBottom: "var(--tok-spaceSm-px)" }}>
-                <div className="strayt-row" style={{ justifyContent: "space-between" }}>
-                  <span>{c.name}</span>
-                  <span>{c.yes}/{c.mid}/{c.no} 已/中/未</span>
-                </div>
-                <Progress
-                  percent={c.total ? Math.round((c.yes / c.total) * 100) : 0}
-                  showInfo={false}
+    <>
+      <Drawer
+        open={!!node}
+        onClose={onClose}
+        width={360}
+        title={<span className="strayt-row"><ThunderboltOutlined /> {node.name}</span>}
+      >
+        {node.card_summary ? <p>{node.card_summary}</p> : null}
+        {quote?.text ? (
+          <blockquote className="strayt-muted" style={{ borderLeft: "var(--tok-lineWidth-px) solid var(--tok-chartEdge)", marginInline: 0, paddingLeft: "var(--tok-spaceSm-px)" }}>
+            {quote.text}
+            <div style={{ marginTop: "var(--tok-spaceXs-px)" }}>
+              {quote.file_id ? (
+                <Button
+                  type="link"
                   size="small"
-                />
-              </div>
-            ))}
+                  loading={opening}
+                  onClick={() => void openSource()}
+                  title="打开原始文件并定位到引文页"
+                  style={{ padding: 0, height: "auto" }}
+                >
+                  出处：{quote.file_name ?? "原文件"}
+                  {pageNo ? ` · 第 ${pageNo} 页` : ""}
+                </Button>
+              ) : pageNo ? (
+                <span>出处：第 {pageNo} 页</span>
+              ) : (
+                <span>出处：原始文件已删除，无法回看</span>
+              )}
+            </div>
+          </blockquote>
+        ) : null}
+        <div style={{ marginTop: "var(--tok-spaceMd-px)" }}>
+          <div className="strayt-muted" style={{ marginBottom: "var(--tok-spaceSm-px)" }}>掌握度（F16，离线也走弱同步）</div>
+          <Segmented
+            value={mastery}
+            onChange={(v) => void setM(String(v))}
+            disabled={saving}
+            options={MASTERY_ORDER.map((m) => ({ value: m, label: MASTERY_LABEL[m] }))}
+          />
         </div>
-      ) : null}
-    </Drawer>
+        {stats ? (
+          <div className="strayt-muted" style={{ marginTop: "var(--tok-spaceLg-px)" }}>
+            {stats.by_category
+              .filter((c) => c.total > 0)
+              .map((c) => (
+                <div key={c.category_id ?? "none"} style={{ marginBottom: "var(--tok-spaceSm-px)" }}>
+                  <div className="strayt-row" style={{ justifyContent: "space-between" }}>
+                    <span>{c.name}</span>
+                    <span>{c.yes}/{c.mid}/{c.no} 已/中/未</span>
+                  </div>
+                  <Progress
+                    percent={c.total ? Math.round((c.yes / c.total) * 100) : 0}
+                    showInfo={false}
+                    size="small"
+                  />
+                </div>
+              ))}
+          </div>
+        ) : null}
+      </Drawer>
+
+      <Modal
+        open={!!source}
+        title={source ? `原文：${source.name}${source.page ? ` · 第 ${source.page} 页` : ""}` : "原文"}
+        onCancel={closeSource}
+        footer={null}
+        width="85%"
+        destroyOnHidden
+        styles={{ body: { height: "72vh", padding: 0 } }}
+      >
+        {source ? (
+          <iframe
+            src={source.url}
+            title="原文预览"
+            style={{ width: "100%", height: "100%", border: 0 }}
+          />
+        ) : null}
+      </Modal>
+    </>
   );
 }
 

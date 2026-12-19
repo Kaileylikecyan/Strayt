@@ -153,6 +153,73 @@ class Test创建校验:
         assert r.status_code == 409
         assert "未绑定模型档案" in r.json()["error"]["message"]
 
+    def test_should_reject_image_file_without_vision_model(self, rig):
+        """图片资料需要视觉模型：建任务时就拦住，别等任务跑完拿空图。"""
+        with Session(_engine()) as s:
+            s.get(File, FILE_ID).parse_channel = "vision"
+            s.commit()
+        r = rig["client"].post(
+            "/api/v1/jobs",
+            json={"project_id": rig["graph"], "file_id": FILE_ID, "type": "graph_extract"},
+            headers=rig["auth"],
+        )
+        assert r.status_code == 409
+        assert "视觉模型" in r.json()["error"]["message"]
+        assert rig["submitted"] == []
+
+    def test_should_allow_pdf_when_only_vision_model_bound(self, rig, monkeypatch):
+        """上传侧只认扩展名，PDF 可能没有文本层：只绑视觉模型也放行，交给引擎判通道。"""
+        import app.api.routers.jobs as jobs_router
+        from app.jobs.graph import GraphExtractorBundle
+
+        monkeypatch.setattr(
+            jobs_router,
+            "resolve_extractor",
+            lambda db, pid: GraphExtractorBundle(
+                None,
+                None,
+                None,
+                vision_extractor=object(),
+                vision_provider="qwen",
+                vision_model="qwen-vl-max",
+            ),
+        )
+        r = rig["client"].post(
+            "/api/v1/jobs",
+            json={"project_id": rig["graph"], "file_id": FILE_ID, "type": "graph_extract"},
+            headers=rig["auth"],
+        )
+        assert r.status_code == 201, r.text
+
+    def test_should_reject_txt_without_text_model(self, rig, monkeypatch):
+        """没有文本层这个借口：纯文本资料缺文本模型，建任务时就该拦住。"""
+        import app.api.routers.jobs as jobs_router
+        from app.jobs.graph import GraphExtractorBundle
+
+        with Session(_engine()) as s:
+            s.get(File, FILE_ID).orig_name = "a.txt"
+            s.commit()
+        monkeypatch.setattr(
+            jobs_router,
+            "resolve_extractor",
+            lambda db, pid: GraphExtractorBundle(
+                None,
+                None,
+                None,
+                vision_extractor=object(),
+                vision_provider="qwen",
+                vision_model="qwen-vl-max",
+            ),
+        )
+        r = rig["client"].post(
+            "/api/v1/jobs",
+            json={"project_id": rig["graph"], "file_id": FILE_ID, "type": "graph_extract"},
+            headers=rig["auth"],
+        )
+        assert r.status_code == 409
+        assert "文本模型" in r.json()["error"]["message"]
+        assert rig["submitted"] == []
+
     def test_should_create_and_submit_graph_job(self, rig):
         r = rig["client"].post(
             "/api/v1/jobs",
@@ -204,6 +271,9 @@ class Test确认:
         g = rig["client"].get(f"/api/v1/projects/{rig['graph']}/graph", headers=rig["auth"]).json()
         assert {n["name"] for n in g["nodes"]} == {"水网", "航运"}
         assert all(n["quote"]["text"] for n in g["nodes"])
+        # 出处回看要能定位到原文件：quote 必须带 file_id（F14）
+        assert all(n["quote"]["file_id"] for n in g["nodes"])
+        assert {n["quote"]["file_name"] for n in g["nodes"]} == {"a.pdf"}
         assert len(g["edges"]) == 1
         assert g["edges"][0]["from_node"] != g["edges"][0]["to_node"]
 

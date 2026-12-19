@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -36,8 +36,16 @@ from app.core.errors import (
     jsonable_errors,
 )
 from app.jobs.engine import recover_orphaned_jobs, run_manager
+from app.maintenance import MAINTENANCE_INTERVAL_SECONDS, purge_safely
 
 API_PREFIX = "/api/v1"
+
+
+async def _maintenance_loop() -> None:
+    """每天清一次回收站（``purge_recycle`` 之前没有调用点，回收站只进不出）。"""
+    while True:
+        await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+        await asyncio.to_thread(purge_safely)
 
 
 @asynccontextmanager
@@ -49,7 +57,13 @@ async def lifespan(_app: FastAPI):
     # 重启会把后台协程全丢了（RunManager 的取舍）。把那些没人在跑的任务落成
     # interrupted，客户端就能显示「续跑」而不是永远转圈。
     recover_orphaned_jobs()
+    # 回收站/废弃分片：启动先清一次，之后每天一次。放线程里跑，别卡启动。
+    await asyncio.to_thread(purge_safely)
+    maintenance = asyncio.create_task(_maintenance_loop())
     yield
+    maintenance.cancel()
+    with suppress(asyncio.CancelledError):
+        await maintenance
     # 关窗前把后台任务收干净：正在跑的任务要么等它跑到单元边界，要么让
     # checkpoint 停在原处（下次 resume 接着跑），别留一堆悬空协程。
     await run_manager.shutdown()

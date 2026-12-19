@@ -137,6 +137,50 @@ class TestApiKeyBasics:
         assert client.delete("/api/v1/settings/api-keys/nope", headers=auth).status_code == 404
 
 
+class TestModelProfileVisionSlot:
+    """视觉能力位不许配成死路（只绑 DeepSeek 时会一路看到「视觉 未启用」）。"""
+
+    def test_should_reject_vision_key_of_provider_without_vision(self, client, auth) -> None:
+        key = _key(client, auth, provider="deepseek").json()
+        r = client.post(
+            "/api/v1/settings/model-profiles",
+            headers=auth,
+            json={"name": "扫描", "text_key_id": key["id"], "vision_key_id": key["id"]},
+        )
+        assert r.status_code == 400
+        assert "没有视觉模型" in r.json()["error"]["message"]
+
+    def test_should_allow_explicit_model_on_custom_endpoint(self, client, auth) -> None:
+        """自建端点可能跑着本地视觉模型：手填了模型名就放行。"""
+        key = _key(
+            client,
+            auth,
+            provider="openai_compatible",
+            secret="sk-local-abcdefgh",
+            base_url="http://127.0.0.1:11434/v1",
+        ).json()
+        r = client.post(
+            "/api/v1/settings/model-profiles",
+            headers=auth,
+            json={
+                "name": "本地视觉",
+                "text_key_id": key["id"],
+                "vision_key_id": key["id"],
+                "vision_model": "llava:13b",
+            },
+        )
+        assert r.status_code == 201, r.text
+
+    def test_should_allow_text_only_profile(self, client, auth) -> None:
+        key = _key(client, auth, provider="deepseek").json()
+        r = client.post(
+            "/api/v1/settings/model-profiles",
+            headers=auth,
+            json={"name": "仅文本", "text_key_id": key["id"], "text_model": "deepseek-chat"},
+        )
+        assert r.status_code == 201, r.text
+
+
 class TestKvGuard:
     def test_should_refuse_writing_password_hash(self, client, auth) -> None:
         """通用 KV 写接口不得改写口令哈希。

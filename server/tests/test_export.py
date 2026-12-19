@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 
 import pytest
+from app.core.deps import PASSWORD_HASH_KEY
 from app.db.models import (
     ApiKey,
     CardQuote,
@@ -22,8 +24,12 @@ from app.db.models import (
     Piece,
     Plan,
     Project,
+    Setting,
     utcnow,
 )
+from app.scripts.import_snapshot import TABLE_ORDER
+from app.scripts.import_snapshot import main as import_main
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 
@@ -120,3 +126,44 @@ class Test导出:
     def test_snapshot_requires_auth(self, client, world):
         r = client.get("/api/v1/export/snapshot")
         assert r.status_code == 401
+
+
+class Test导入:
+    """导出 → 导入闭环：导入是整库覆盖，口令哈希必须保住。"""
+
+    def _dump(self, client, auth, tmp_path) -> tuple[dict, str]:
+        body = client.get("/api/v1/export/snapshot", headers=auth).json()
+        path = tmp_path / "snapshot.json"
+        path.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+        return body, str(path)
+
+    def test_roundtrip_restores_every_table(self, client, auth, world, tmp_path, db_session):
+        body, path = self._dump(client, auth, tmp_path)
+
+        assert import_main([path, "--force"]) == 0
+        db_session.rollback()
+
+        assert db_session.scalar(select(func.count()).select_from(Project)) == 1
+        for name, model in TABLE_ORDER:
+            if name == "settings":
+                continue
+            got = db_session.scalar(select(func.count()).select_from(model))
+            assert got == len(body[name]), f"{name} 行数对不上"
+        assert db_session.get(Setting, PASSWORD_HASH_KEY) is not None, "口令哈希不能被导入清掉"
+        assert db_session.get(Project, world["pid"]).name == "图谱项目"
+        assert db_session.get(File, world["file"]).server_path == "data/abc/raw.pdf"
+
+    def test_refuses_non_empty_db_without_force(self, client, auth, world, tmp_path):
+        _, path = self._dump(client, auth, tmp_path)
+        assert import_main([path]) == 1
+
+    def test_dry_run_does_not_touch_data(self, client, auth, world, tmp_path, db_session):
+        _, path = self._dump(client, auth, tmp_path)
+        assert import_main([path, "--dry-run"]) == 0
+        db_session.rollback()
+        assert db_session.get(Project, world["pid"]) is not None
+
+    def test_rejects_unknown_export_version(self, client, auth, tmp_path):
+        path = tmp_path / "bad.json"
+        path.write_text(json.dumps({"export_version": "999", "projects": []}), encoding="utf-8")
+        assert import_main([str(path)]) == 2

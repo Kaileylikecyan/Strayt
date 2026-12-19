@@ -20,7 +20,15 @@ from app.graph.extract import (
     GraphUnit,
     parse_json,
 )
-from app.llm.base import ChatMessage, ChatResult, LLMError, LLMErrorKind, LLMProvider, Usage
+from app.llm.base import (
+    ChatMessage,
+    ChatResult,
+    ImagePart,
+    LLMError,
+    LLMErrorKind,
+    LLMProvider,
+    Usage,
+)
 
 SRC = (
     "上海是一座依水而兴的城市。黄浦江穿城而过，把市区一分为二。\n\n"
@@ -49,6 +57,31 @@ class FakeProvider(LLMProvider):
             raise item
         return ChatResult(
             text=item, usage=Usage(prompt_tokens=100, completion_tokens=20), model=self.model
+        )
+
+
+class FakeVisionProvider(LLMProvider):
+    """只走视觉通道的假服务商。文本调用若被走到会直接炸，防止走错分支。"""
+
+    name = "qwen"
+    display_name = "假视觉服务商"
+    base_url = "https://example.invalid"
+    supports_vision = True
+
+    def __init__(self, text: str) -> None:
+        super().__init__("sk-test", "qwen-vl-max")
+        self.text = text
+        self.calls: list[list[ChatMessage]] = []
+
+    async def chat(self, messages, *, max_tokens=None):  # pragma: no cover - 不应发生
+        raise AssertionError("图片抽取不该走文本 chat()")
+
+    async def chat_vision(self, messages, *, max_tokens=None):
+        self.calls.append(messages)
+        return ChatResult(
+            text=self.text,
+            usage=Usage(prompt_tokens=300, completion_tokens=50),
+            model=self.model,
         )
 
 
@@ -255,3 +288,31 @@ class Test图节点序列化:
         assert again.nodes[0].name == "n"
         assert again.usage.prompt_tokens == 1
         assert again.usage.completion_tokens == 2
+
+
+class Test视觉抽取:
+    @pytest.mark.asyncio
+    async def test_should_send_image_part_and_skip_quote_verification(self):
+        """图片没有文本层：引文只要求非空，不做逐字核对。"""
+        p = FakeVisionProvider(_payload(nodes=[_node(quote="图里写着的原文，文本层里查不到")]))
+        gu = await GraphExtractor(p).extract_image_async(
+            b"\xff\xd8fake-jpeg", mime="image/jpeg", title="思维导图"
+        )
+        assert len(gu.nodes) == 1
+        assert gu.usage.prompt_tokens == 300
+
+        first = p.calls[0][-1]
+        assert first.role == "user"
+        assert isinstance(first.content, list)
+        assert any(isinstance(part, ImagePart) for part in first.content)
+        # 视觉专用系统提示词，明确要求先读图
+        assert "图片" in p.calls[0][0].content
+
+    @pytest.mark.asyncio
+    async def test_should_reject_empty_image(self):
+        from app.graph.extract import GraphError
+
+        with pytest.raises(GraphError, match="图片为空"):
+            await GraphExtractor(FakeVisionProvider(_payload())).extract_image_async(
+                b"", mime="image/jpeg", title="空图"
+            )

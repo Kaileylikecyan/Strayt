@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 from pathlib import PurePosixPath
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -33,11 +33,12 @@ from app.core.errors import (
 )
 from app.db.models import File as FileRow
 from app.db.models import UploadSession, new_id, utcnow
+from app.parse.raster import IMAGE_EXTENSIONS
 from app.storage.local import get_storage, sha256_bytes
 
 router = APIRouter(prefix="/files", tags=["文件"])
 
-_ALLOWED_EXT = {".pdf", ".docx", ".txt", ".md"}
+_ALLOWED_EXT = {".pdf", ".docx", ".txt", ".md", *IMAGE_EXTENSIONS}
 _MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2GB 上限，防磁盘打满
 
 
@@ -48,8 +49,30 @@ def _safe_ext(orig_name: str) -> str:
     return ext
 
 
+def _channel_of(ext: str) -> str:
+    """图片没有文本层，上传时就标成视觉通道；其余仍走文本解析。"""
+    return "vision" if ext in IMAGE_EXTENSIONS else "text"
+
+
+def _resurrect(row: FileRow, orig_name: str, rel: str, size: int, channel: str) -> None:
+    """把软删的 File 行复活（同内容重新上传）。
+
+    ``files`` 的唯一键 ``(project_id, sha256)`` 决定同项目同内容只能有一行，
+    所以重传只能复用旧行。但旧行若还带着 ``deleted_at``，列表接口按
+    ``deleted_at IS NULL`` 过滤后永远看不到它 —— 上传明明 201 成功、资料列表
+    却空白（用户误以为没传上去，反复重传）。
+    """
+    row.deleted_at = None
+    row.recycle_path = None
+    row.orig_name = orig_name
+    row.server_path = rel
+    row.size = size
+    row.parse_channel = channel
+    row.uploaded_at = utcnow()
+
+
 def _attach_file(
-    db: Session, project_id: str, orig_name: str, rel: str, sha: str, size: int
+    db: Session, project_id: str, orig_name: str, rel: str, sha: str, size: int, channel: str
 ) -> FileRow:
     """同内容去重：SHA-256 命中就复用磁盘实体，但按项目建独立 File 行。
 
@@ -57,12 +80,31 @@ def _attach_file(
     资料可以挂到多个项目（换个科目再学一遍）。项目内重复上传则直接返回已有行。
     早期版本这里是全局 ``sha256`` 唯一，第二次传同一份资料会拿到**别的项目**的行，
     结果就是建任务时 409「文件不属于该项目」。
+
+    **软删行必须复活**：只查 ``deleted_at IS NULL`` 会漏掉「删了再传同一份」的
+    场景，随后插入撞唯一键或返回已删除行，两种都表现为「上传成功但不显示」。
     """
-    existing = db.scalar(
-        select(FileRow).where(FileRow.project_id == project_id, FileRow.sha256 == sha)
+    live = db.scalar(
+        select(FileRow).where(
+            FileRow.project_id == project_id,
+            FileRow.sha256 == sha,
+            FileRow.deleted_at.is_(None),
+        )
     )
-    if existing is not None:
-        return existing
+    if live is not None:
+        # 同内容换了扩展名（例如先传 .txt 再传同字节的 .png）时通道以本次为准。
+        live.parse_channel = channel
+        return live
+
+    trashed = db.scalar(
+        select(FileRow)
+        .where(FileRow.project_id == project_id, FileRow.sha256 == sha)
+        .order_by(FileRow.uploaded_at.desc())
+    )
+    if trashed is not None:
+        _resurrect(trashed, orig_name, rel, size, channel)
+        return trashed
+
     f = FileRow(
         id=new_id(),
         project_id=project_id,
@@ -70,21 +112,25 @@ def _attach_file(
         orig_name=orig_name,
         sha256=sha,
         size=size,
+        parse_channel=channel,
     )
     db.add(f)
     return f
 
 
 @router.get("", response_model=list[FileOut], summary="项目资料列表")
-def list_files(project_id: str, db: Session = Depends(get_db)) -> list[FileRow]:
-    load_project(db, project_id)
-    return list(
-        db.scalars(
-            select(FileRow)
-            .where(FileRow.project_id == project_id, FileRow.deleted_at.is_(None))
-            .order_by(FileRow.uploaded_at)
-        )
+def list_files(
+    project_id: str,
+    include_deleted: bool = Query(False, description="回收站视图：只列已删文件"),
+    db: Session = Depends(get_db),
+) -> list[FileRow]:
+    # 回收站视图允许项目本身也在回收站（否则删掉项目就看不到里面的资料了）
+    load_project(db, project_id, allow_deleted=include_deleted)
+    stmt = select(FileRow).where(FileRow.project_id == project_id)
+    stmt = stmt.where(
+        FileRow.deleted_at.is_not(None) if include_deleted else FileRow.deleted_at.is_(None)
     )
+    return list(db.scalars(stmt.order_by(FileRow.uploaded_at)))
 
 
 @router.post("", response_model=FileOut, status_code=201, summary="直传上传（≤50MB）")
@@ -118,7 +164,7 @@ async def upload_direct(
     if not st.abs_path(rel).exists():
         st.write_atomic(rel, data)
 
-    row = _attach_file(db, project_id, orig_name, rel, digest, len(data))
+    row = _attach_file(db, project_id, orig_name, rel, digest, len(data), _channel_of(ext))
     db.commit()
     db.refresh(row)
     return row
@@ -218,10 +264,29 @@ def complete_session(session_id: str, db: Session = Depends(get_db)) -> FileRow:
     s = db.get(UploadSession, session_id)
     if s is None:
         raise not_found("上传会话", session_id)
+    st = get_storage()
     if s.status == "complete":
-        row = db.scalar(select(FileRow).where(FileRow.sha256 == s.sha256))
-        if row is not None:
-            return row
+        # 幂等：重复 complete 必须返回**本项目**那一行。早期这里只按全局 sha 查，
+        # 同一份资料挂到第二个项目时会拿到别的项目的行（建任务随即 409）。
+        row = db.scalar(
+            select(FileRow)
+            .where(FileRow.project_id == s.project_id, FileRow.sha256 == s.sha256)
+            .order_by(FileRow.uploaded_at.desc())
+        )
+        if row is None:
+            raise conflict(ErrorCode.UPLOAD_SESSION_INVALID, "会话已完成，但文件记录缺失")
+        if row.deleted_at is not None:
+            ext = PurePosixPath(s.orig_name).suffix.lower()
+            rel = st.alloc_relpath(s.sha256, ext)
+            if not st.abs_path(rel).exists():
+                raise conflict(
+                    ErrorCode.UPLOAD_SESSION_INVALID,
+                    "文件实体已进回收站，请重新走一次上传",
+                )
+            _resurrect(row, s.orig_name, rel, s.size, _channel_of(ext))
+            db.commit()
+            db.refresh(row)
+        return row
     if s.status != "pending":
         raise conflict(ErrorCode.UPLOAD_SESSION_INVALID, f"会话已 {s.status}")
 
@@ -234,7 +299,6 @@ def complete_session(session_id: str, db: Session = Depends(get_db)) -> FileRow:
             detail={"missing": missing[:50]},
         )
 
-    st = get_storage()
     parts = [st.chunk_path(session_id, i) for i in range(s.total_chunks)]
     ext = PurePosixPath(s.orig_name).suffix.lower()
     rel = st.alloc_relpath(s.sha256, ext)
@@ -254,7 +318,9 @@ def complete_session(session_id: str, db: Session = Depends(get_db)) -> FileRow:
             detail={"expected": s.sha256, "actual": stored.sha256},
         )
 
-    row = _attach_file(db, s.project_id, s.orig_name, rel, stored.sha256, stored.size)
+    row = _attach_file(
+        db, s.project_id, s.orig_name, rel, stored.sha256, stored.size, _channel_of(ext)
+    )
     s.status = "complete"
     s.updated_at = utcnow()
     db.commit()
@@ -278,6 +344,36 @@ def delete_file(file_id: str, db: Session = Depends(get_db)) -> None:
     f = db.get(FileRow, file_id)
     if f is None or f.deleted_at is not None:
         raise not_found("文件", file_id)
+    # 先搬实体再落库：反过来的话搬失败会留下「已删但文件还在」的不一致。
+    f.recycle_path = get_storage().to_recycle(f.server_path, f.project_id)
     f.deleted_at = utcnow()
     db.commit()
-    get_storage().to_recycle(f.server_path, f.project_id)
+
+
+@router.post("/{file_id}/restore", response_model=FileOut, summary="从回收站恢复文件")
+def restore_file(file_id: str, db: Session = Depends(get_db)) -> FileRow:
+    """把软删的文件恢复成活行，并把实体从回收站搬回内容寻址路径。
+
+    项目本身在回收站时**拒绝**：恢复了也看不到，先恢复项目（否则用户以为没生效）。
+    """
+    f = db.get(FileRow, file_id)
+    if f is None or f.deleted_at is None:
+        raise not_found("回收站文件", file_id)
+    load_project(db, f.project_id)
+
+    st = get_storage()
+    restored = bool(f.recycle_path) and st.from_recycle(f.recycle_path or "", f.server_path)
+    if not restored:
+        # 历史行没记 recycle_path：实体可能还在原路径（没搬过），也可能已被清理
+        restored = st.abs_path(f.server_path).exists()
+    if not restored:
+        raise conflict(
+            ErrorCode.CONFLICT,
+            "回收站里已找不到这个文件的实体（可能超过保留期被清理），请重新上传",
+        )
+
+    f.deleted_at = None
+    f.recycle_path = None
+    db.commit()
+    db.refresh(f)
+    return f

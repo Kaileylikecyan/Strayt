@@ -116,3 +116,46 @@ class Test每日待办聚合:
         assert body["stats"] == {"total": 0, "open": 0, "done": 0}
         for k in ("overdue", "today", "later", "unscheduled", "done"):
             assert body[k] == []
+
+
+class Test阶段计划写入:
+    """建行只能走 REST：``/sync/batch`` 对不存在的实体是 skipped，建不了。"""
+
+    def test_create_update_delete(self, client, auth, plans):
+        pid = plans["pid"]
+        r = client.post(
+            "/api/v1/plans",
+            headers=auth,
+            json={"project_id": pid, "title": "新计划", "due_date": "2026-10-10", "sort_order": 3},
+        )
+        assert r.status_code == 201, r.text
+        plan_id = r.json()["id"]
+        assert r.json()["status"] == "todo"
+
+        r2 = client.patch(
+            f"/api/v1/plans/{plan_id}",
+            headers=auth,
+            json={"status": "done", "due_date": None},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["status"] == "done"
+        assert r2.json()["due_date"] is None, "显式传 null 表示清空到期日"
+
+        listed = client.get("/api/v1/plans", headers=auth, params={"project_id": pid}).json()
+        assert plan_id in {x["id"] for x in listed}
+        assert listed[-1]["id"] == plan_id, "已完成排最后"
+
+        assert client.delete(f"/api/v1/plans/{plan_id}", headers=auth).status_code == 204
+        listed = client.get("/api/v1/plans", headers=auth, params={"project_id": pid}).json()
+        assert plan_id not in {x["id"] for x in listed}
+
+    def test_create_in_unknown_project_rejected(self, client, auth):
+        r = client.post(
+            "/api/v1/plans", headers=auth, json={"project_id": "nope", "title": "孤儿计划"}
+        )
+        assert r.status_code == 404
+        assert r.json()["error"]["code"] == "not_found"
+
+    def test_patch_unknown_plan_rejected(self, client, auth):
+        r = client.patch("/api/v1/plans/nope", headers=auth, json={"title": "x"})
+        assert r.status_code == 404

@@ -38,7 +38,8 @@ from app.llm.base import Usage
 from app.llm.pricing import estimate_cost
 from app.parse import blocks as B
 from app.parse import parse_document
-from app.parse.base import ParseError
+from app.parse.base import ParsedDoc, ParseError
+from app.parse.raster import IMAGE_EXTENSIONS, pdf_page_count
 from app.persist import SaveOutcome, SaveResult, save_piece
 from app.storage.local import get_storage
 
@@ -68,6 +69,11 @@ class Unit:
     #: **不进 to_json** —— 它是加工用的中间索引，不参与 checkpoint 键，
     #: 序列化进 checkpoint 只会让每次解析多写几十 KB。
     zh_blocks: list[int] | None = None
+    #: 视觉单元：图片文件的磁盘路径，或扫描件 PDF 的路径。
+    #: ``image_page`` 为 ``None`` 表示 ``image_path`` 本身是图片；否则是 PDF 的
+    #: 0 起页号，加工时按页光栅化。两者都不进 checkpoint（路径可重算）。
+    image_path: str | None = None
+    image_page: int | None = None
 
     @property
     def key(self) -> str:
@@ -158,29 +164,69 @@ def build_plan(db: Session, file_row: File) -> Plan:
     顺带写一条 ``file_parses``：文档要求原文抽取结果可复查（② 的清洗规则以后
     会改，得能重跑对比）。``tokens_used`` 留 0 —— 解析本身不调模型。
 
-    ``parse_channel`` 只有 ``text`` / ``vision`` 两种：``text`` 表示有文本层
-    （PDF 文本层 / 纯文本 ``.txt`` ``.md``），直接抽取；``vision`` 表示扫描件，
-    必须走视觉 OCR，一期未实现，明确报错而不是静默产出 0 篇。
-    """
-    # 先看通道再看磁盘：扫描件没配 OCR 是"设置错了"，报这个比报"文件不在磁盘"
-    # 更有指向性，用户一看就知道该去改设置而不是重传文件。
-    if file_row.parse_channel != "text":
-        raise NotImplementedError(
-            "扫描件需要走视觉 OCR，一期未实现。请改走「文本层 PDF」并重新上传。"
-        )
+    ``parse_channel`` 只有 ``text`` / ``vision`` 两种：
 
+    - ``text``：有文本层（PDF 文本层 / 纯文本 ``.txt`` ``.md``），直接抽取；
+    - ``vision``：图片文件或扫描件 PDF。图片一张一个单元；扫描件 PDF **不走
+      文本层**，由视觉模型逐页识别。背诵项目必须有文本层，视觉资料会明确报错，
+      而不是静默产出 0 篇。
+
+    扫描件 PDF 的上传侧只知道扩展名（``.pdf``），探测不到没有文本层，所以这里
+    收到 ``scan_needs_vision`` 后自动切到视觉通道，并把 ``files.parse_channel``
+    改写成 ``vision``，后续重跑不必再试一遍文本提取。
+    """
     path = get_storage().abs_path(file_row.server_path)
+    project = db.get(Project, file_row.project_id)
+    is_graph = project is not None and project.type == "graph"
+    ext = path.suffix.lower()
+    if file_row.parse_channel == "vision" and ext == ".pdf" and not is_graph:
+        # 先看通道再看磁盘：背诵项目拿到扫描件是「资料类型用错了」，报这个比
+        # 报「文件不在磁盘上」更有指向性。
+        raise ParseError(
+            "vision_not_supported",
+            "背诵项目需要中英文本层，扫描件/图片无法对齐；请改用文本层 PDF。",
+        )
     if not path.exists():
         raise FileNotFoundError(f"文件不在磁盘上：{file_row.server_path}")
 
-    doc = parse_document(path)
+    stem = Path(file_row.orig_name).stem
+    vision_units: list[Unit] | None = None
+
+    if file_row.parse_channel == "vision" and ext in IMAGE_EXTENSIONS:
+        doc = parse_document(path)
+    elif file_row.parse_channel == "vision" and ext == ".pdf":
+        page_count = pdf_page_count(path)
+        doc = ParsedDoc(channel="vision", page_count=page_count)
+        vision_units = _vision_pdf_units(path, page_count, stem)
+    else:
+        try:
+            doc = parse_document(path)
+        except ParseError as exc:
+            if exc.kind == "scan_needs_vision" and is_graph and ext == ".pdf":
+                # 没有文本层：图谱项目自动改走视觉通道。视觉模型没配置时，
+                # 引擎会在单元边界给出一条可操作的失败原因（见 jobs/graph.py）。
+                page_count = pdf_page_count(path)
+                doc = ParsedDoc(channel="vision", page_count=page_count, warnings=[exc.message])
+                vision_units = _vision_pdf_units(path, page_count, stem)
+                file_row.parse_channel = "vision"
+            else:
+                raise
+
+    if doc.channel == "vision" and file_row.parse_channel != "vision":
+        file_row.parse_channel = "vision"
+
     db.add(
         FileParse(
             file_id=file_row.id,
-            channel=file_row.parse_channel,
+            channel=doc.channel,
             status="success",
             raw_text=doc.raw_text(),
-            pages_json=doc.to_pages_json(),
+            # 视觉资料没有文本块；按页记一个「有图」标记，保留页数以便出处回看。
+            pages_json=(
+                doc.to_pages_json()
+                if doc.channel == "text"
+                else [{"page": i, "blocks": [], "image": True} for i in range(doc.page_count)]
+            ),
             # 每次运行都留一行，便于规则改版后重跑对比（②的清洗规则会改）。
             # 靠 parser_version 区分是哪一版规则产出的，否则这些行无法分辨。
             parser_version=doc.parser_version,
@@ -190,9 +236,15 @@ def build_plan(db: Session, file_row: File) -> Plan:
 
     # 图谱项目不切「篇目」——它是按文件/分节整块抽取知识点的，直接每节一个单元。
     # 背诵项目才需要 ③ 结构识别把版面切成中英配对的篇目。
-    project = db.get(Project, file_row.project_id)
-    if project is not None and project.type == "graph":
-        units = _graph_units(doc.raw_text(), Path(file_row.orig_name).stem)
+    if doc.channel == "vision":
+        if not is_graph:
+            raise ParseError(
+                "vision_not_supported",
+                "背诵项目需要中英文本层，图片/扫描件无法对齐；请改用文本层 PDF。",
+            )
+        units = vision_units if vision_units is not None else _image_units(doc, stem)
+    elif is_graph:
+        units = _graph_units(doc.raw_text(), stem)
     else:
         pieces = B.to_pieces(B.scan(doc.blocks))
         units = [
@@ -239,6 +291,40 @@ def _graph_units(text: str, default_title: str) -> list[Unit]:
         title = m.group(1).strip() or f"片段{len(units) + 1}"
         units.append(Unit(index=len(units), title=title, zh=body, en="", page=0))
     return units
+
+
+def _image_units(doc: ParsedDoc, title: str) -> list[Unit]:
+    """图片文件：一张图一个视觉单元。``doc.page_images`` 是图片绝对路径。"""
+    images = [p for p in doc.page_images if p]
+    return [
+        Unit(
+            index=i,
+            title=title if len(images) == 1 else f"{title} #{i + 1}",
+            zh="",
+            en="",
+            page=i,
+            zh_page=i,
+            image_path=p,
+        )
+        for i, p in enumerate(images)
+    ]
+
+
+def _vision_pdf_units(path: Path, page_count: int, title: str) -> list[Unit]:
+    """扫描件 PDF：一页一个视觉单元，加工时才按页光栅化（不整份读进内存）。"""
+    return [
+        Unit(
+            index=i,
+            title=title if page_count == 1 else f"{title} 第{i + 1}页",
+            zh="",
+            en="",
+            page=i,
+            zh_page=i,
+            image_path=str(path),
+            image_page=i,
+        )
+        for i in range(page_count)
+    ]
 
 
 # ==========================================================================

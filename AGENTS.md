@@ -55,6 +55,12 @@ uv sync                                  # 装依赖
 uv run alembic upgrade head              # 迁移
 uv run uvicorn app.main:app --reload --port 8000
 uv run python -m app.scripts.set_password   # 设置/重置访问口令（也可在客户端首次接入时创建）
+uv run python -m app.scripts.backup         # 备份 DB+原始文件到 var/backup/<时间戳>/（--keep-days 14）
+uv run python -m app.scripts.import_snapshot snapshot.json --dry-run   # 校验导出的 JSON 快照
+uv run python -m app.scripts.import_snapshot snapshot.json --force     # 整库还原（非空库必须 --force）
+uv run python -m app.scripts.purge_recycle --dry-run   # 看会清什么；去掉 --dry-run 才删（默认留 7 天）
+# 物理备份还原：mysql -u ... strayt < var/backup/<时间戳>/db.sql，再把 storage/ 拷回 var/storage/。
+# JSON 快照还原用上面的 import_snapshot；两种备份都要成对使用（实体不在 SQL/JSON 里）。
 uv run pytest
 uv run ruff check . && uv run ruff format .
 
@@ -174,6 +180,9 @@ PDF ─→ ①版面提取(pypdf layout) ─→ ②页级清洗 ─→ ③块结
 
 - ①**必须**用 `extraction_mode="layout"`。样板 PDF 零空行全硬换行，plain 模式拿不到段落边界。
   `layout` 会依 y 距离与字高推断空行（pypdf 6.19 已验证支持）。
+  **这条只管有文本层的 PDF**；扫描件与图片没有文本层，走视觉通道
+  （`app/parse/raster.py` 逐页光栅化 / 图片归一化 → `GraphExtractor.extract_image_async`
+  → 模型 `chat_vision`），不经过 ①~⑤。视觉通道只服务图谱项目，背诵项目仍要求文本层。
 - ②**禁止硬编码页数**（原型 `共 50 页` 写死是已修 bug）。
 - ③ 结构正则**外置为可配置规则**，不同资料版式不同。
 - ④ 语言判别用 `zh_ratio < 0.3`；用高精度终止符（`谢谢大家！` / `Thank you all!`）辅助定位块尾。

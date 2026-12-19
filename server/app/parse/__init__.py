@@ -1,7 +1,8 @@
 """解析器注册与按扩展名分发。
 
 ``build_plan`` 原来写死 ``PdfParser``；随着「图片 → OCR → 文本」桥接
-（ADR-0013）引入纯文本输入，改为按扩展名挑选解析器。
+（ADR-0013）引入纯文本输入，改为按扩展名挑选解析器。图片直接走视觉通道
+（``ImageParser`` 只校验文件并标记页图，文字识别由图谱抽取调视觉模型完成）。
 """
 
 from __future__ import annotations
@@ -9,10 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.parse.base import ParsedDoc, ParseError, Parser
+from app.parse.image import ImageParser
 from app.parse.pdf import PdfParser
 from app.parse.txt import TxtParser
 
-_PARSERS: tuple[Parser, ...] = (PdfParser(), TxtParser())
+_PARSERS: tuple[Parser, ...] = (PdfParser(), TxtParser(), ImageParser())
 
 
 def parse_document(path: Path) -> ParsedDoc:

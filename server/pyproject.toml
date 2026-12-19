@@ -16,6 +16,10 @@ dependencies = [
     "httpx>=0.27",
     "pypdf>=6.19",
     "pdfplumber>=0.11",
+    # 视觉通道：PDF 逐页光栅化（pypdfium2）+ 图片归一化（Pillow）。
+    # 两者原本是 pdfplumber 的传递依赖，这里显式声明，避免上游换实现时静默失效。
+    "pypdfium2>=5",
+    "pillow>=10",
     "python-docx>=1.1",
     "argon2-cffi>=23",
 ]

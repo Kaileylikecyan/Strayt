@@ -167,6 +167,7 @@ export type PairOut = SchemaTypes["PairOut"];
 export type CheckinOut = SchemaTypes["CheckinOut"];
 export type ApiKeyOut = SchemaTypes["ApiKeyOut"];
 export type PlanListOut = SchemaTypes["PlanListOut"];
+export type PlanOut = SchemaTypes["PlanOut"];
 export type GoalOut = SchemaTypes["GoalOut"];
 export type FileOut = SchemaTypes["FileOut"];
 export type JobOut = SchemaTypes["JobOut"];

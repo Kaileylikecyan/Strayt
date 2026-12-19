@@ -191,6 +191,32 @@ class ModelProfileOut(ORMModel):
     updated_at: datetime
 
 
+def _check_vision_slot(db: Session, key_id: str | None, model: str | None) -> None:
+    """视觉能力位别配成死路。
+
+    只绑了一把 DeepSeek / MiniMax 的 Key 时，用户很容易在「视觉 Key」里随手选
+    同一个 Key，然后一路看到「视觉 未启用」却不知道原因 —— 因为这些厂商根本
+    没有视觉模型。这里在保存时就说清楚，而不是留一个永远不会成功的配置。
+
+    **显式填了模型名就放行**：本地 Ollama / 自建 OpenAI 兼容端点可能跑着
+    自己的视觉模型，注册表不认识它，不能拦。
+    """
+    if not key_id or (model or "").strip():
+        return
+    key_row = db.get(ApiKey, key_id)
+    if key_row is None:
+        return
+    spec = PROVIDERS.get(key_row.provider)
+    if spec is None or spec.supports_vision or key_row.provider == _CUSTOM_ENDPOINT:
+        return
+    raise bad_request(
+        ErrorCode.VALIDATION,
+        f"{spec.display_name} 没有视觉模型，图片与扫描件无法抽取。请换一家支持视觉的服务商"
+        "（千问 / 智谱 / 豆包 / 月之暗面 / 硅基流动 / OpenAI / Anthropic / Gemini），"
+        "或者把「视觉 Key」留空、只保留文本模型。",
+    )
+
+
 @router.get("/model-profiles", response_model=list[ModelProfileOut], summary="模型档案列表")
 def list_profiles(db: Session = Depends(get_db)) -> list[ModelProfile]:
     return list(db.scalars(select(ModelProfile).order_by(ModelProfile.created_at)))
@@ -205,6 +231,7 @@ def create_profile(body: ModelProfileIn, db: Session = Depends(get_db)) -> Model
     for kid in (body.text_key_id, body.vision_key_id):
         if kid and db.get(ApiKey, kid) is None:
             raise bad_request(ErrorCode.VALIDATION, f"Key 不存在：{kid}")
+    _check_vision_slot(db, body.vision_key_id, body.vision_model)
 
     p = ModelProfile(
         id=new_id(),

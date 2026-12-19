@@ -33,6 +33,12 @@ class ProjectCreate(BaseModel):
     api_profile_id: str | None = None
 
 
+class ProjectProfileIn(BaseModel):
+    """给已有项目换绑/解绑模型档案（``None`` = 解绑）。"""
+
+    api_profile_id: str | None = None
+
+
 class ProjectOut(ORMModel):
     id: str
     name: str
@@ -203,6 +209,12 @@ class PlanIn(BaseModel):
     target_type: Literal["category", "piece"] | None = None
     target_id: str | None = None
     sort_order: int = 0
+
+
+class PlanCreate(PlanIn):
+    """创建阶段计划：必须指明属于哪个项目（PATCH 不允许改项目）。"""
+
+    project_id: str = Field(min_length=1, max_length=32)
 
 
 class PlanPatch(BaseModel):

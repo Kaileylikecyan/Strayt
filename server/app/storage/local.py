@@ -13,7 +13,7 @@ import hashlib
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 
 from app.core.config import get_settings
@@ -137,15 +137,37 @@ class Storage:
         shutil.move(str(src), str(dst))
         return rel_in_recycle
 
+    def from_recycle(self, rel_in_recycle: str, relative: str) -> bool:
+        """把回收站里的实体搬回内容寻址路径。搬成功或实体已在该路径都算成功。
+
+        路径按内容寻址，所以目标位置若已经有同内容实体（期间又传了一次），
+        直接丢掉回收站副本即可，不必覆盖。找不到实体返回 ``False``，由调用方
+        决定报错文案 —— 不在这里抛，因为「恢复」失败通常是历史数据没记路径。
+        """
+        src = (self.recycle / rel_in_recycle).resolve()
+        if not src.is_relative_to(self.recycle.resolve()):
+            raise ValueError(f"回收站路径越界: {rel_in_recycle}")
+        dst = self.abs_path(relative)
+        if dst.exists():
+            src.unlink(missing_ok=True)
+            return True
+        if not src.exists():
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return True
+
     def purge_recycle(self, keep_days: int | None = None) -> int:
         """清理超过保留期的回收站文件。返回删除个数。"""
         days = self.settings.recycle_retention_days if keep_days is None else keep_days
         cutoff = utcnow() - timedelta(days=days)
+        # utcnow() 是 **naive** UTC；fromtimestamp(tz=UTC) 是 aware，直接比会 TypeError。
+        cutoff_ts = cutoff.replace(tzinfo=UTC).timestamp()
         removed = 0
         for p in self.recycle.rglob("*"):
             if not p.is_file():
                 continue
-            if datetime.fromtimestamp(p.stat().st_mtime, tz=UTC) < cutoff:
+            if p.stat().st_mtime < cutoff_ts:
                 p.unlink(missing_ok=True)
                 removed += 1
         return removed

@@ -257,7 +257,8 @@ function CreateJobModal(props: {
 
   const project = projects.find((p) => p.id === projectId);
   const jobType = project?.type === "graph" ? "graph_extract" : "recite_align";
-  const allowed = (f: FileOut) => (jobType === "recite_align" ? true : f.parse_channel === "text" || f.parse_channel === "vision");
+  const allowed = (f: FileOut) =>
+    f.parse_channel === "text" || (jobType === "graph_extract" && f.parse_channel === "vision");
 
   const submit = async () => {
     if (!projectId || !fileId) return;
@@ -306,13 +307,17 @@ function CreateJobModal(props: {
           loading={internalFiles === null && !!projectId}
           options={(internalFiles ?? [])
             .filter(allowed)
-            .map((f) => ({ value: f.id, label: `${f.orig_name}（${f.parse_channel} / ${f.size} B）` }))}
+            .map((f) => ({ value: f.id, label: `${f.orig_name}（${f.parse_channel === "vision" ? "视觉" : "文本"} / ${f.size} B）` }))}
           onChange={(v) => setFileId(v)}
         />
         <p className="strayt-muted" style={{ marginTop: "var(--tok-spaceMd-px)", marginBottom: 0 }}>
           无 API Key 时自动走规则对齐（通道 B），全程不花钱。
         </p>
-        {jobType === "graph_extract" && <p className="strayt-muted">图谱抽取需要配置文本模型 API Key 才能运行。</p>}
+        {jobType === "graph_extract" && (
+          <p className="strayt-muted">
+            图谱抽取需要配置文本模型 API Key；图片与扫描件还需要视觉模型（在「设置 → 模型档案」里配置）。
+          </p>
+        )}
       </div>
     </Modal>
   );

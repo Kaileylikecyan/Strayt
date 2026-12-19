@@ -114,6 +114,9 @@ class File(Base):
     page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 软删后实体在回收站里的相对路径（相对 recycle_dir）；恢复时按它搬回来。
+    # 历史软删行是 NULL（当时没记），恢复只能按内容寻址路径探测。
+    recycle_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     project: Mapped[Project] = relationship(back_populates="files")
     parses: Mapped[list[FileParse]] = relationship(

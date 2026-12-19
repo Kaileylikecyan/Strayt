@@ -62,7 +62,35 @@ function modelOptions(list: ProviderOut[], provider: string | undefined, kind: "
   if (!spec) return [];
   if (spec.base_url_editable) return [];
   const names = kind === "text" ? spec.text_models : spec.vision_models;
-  return names.map((m) => ({ value: m, label: m }));
+  const fallback = kind === "text" ? spec.default_text : spec.default_vision;
+  return names.map((m) => ({ value: m, label: m === fallback ? `${m}（默认）` : m }));
+}
+
+/**
+ * 把档案里的「Key + 模型名」翻成「厂商 · 实际型号」。
+ *
+ * 模型名留空 = 用该厂商默认款，但列表原来只显示「默认」，用户根本看不出
+ * 最后跑的是哪个模型（尤其一个 Key 都可能忘选）。这里补上解析后的型号，
+ * 并标出「厂商默认」，避免「配置了却不知道在用什么」。
+ */
+function describeModel(
+  keyId: string | null | undefined,
+  model: string | null | undefined,
+  keys: Array<{ id: string; provider: string }>,
+  providers: ProviderOut[],
+  kind: "text" | "vision",
+): string {
+  if (!keyId) return "未配置 Key";
+  const providerKey = keys.find((k) => k.id === keyId)?.provider;
+  const spec = providers.find((p) => p.key === providerKey);
+  if (!spec) return model ?? "未知厂商";
+  const resolved = model || (kind === "text" ? spec.default_text : spec.default_vision);
+  if (!resolved) {
+    return kind === "vision" && !spec.supports_vision
+      ? "未启用（该厂商无视觉模型）"
+      : "未启用";
+  }
+  return `${spec.display_name} · ${resolved}${model ? "" : "（厂商默认）"}`;
 }
 
 export function SettingsPage() {
@@ -115,6 +143,19 @@ export function SettingsPage() {
         return { value: k.id, label: bits.join(" · ") };
       }),
     [keys, providers],
+  );
+
+  /** 视觉 Key 的下拉里直接标出「这家没有视觉模型」，免得配出一个永远跑不了的档案。 */
+  const visionKeyOptions = useMemo(
+    () =>
+      keyOptions.map((o) => {
+        const k = keys.find((x) => x.id === o.value);
+        const spec = providers.find((p) => p.key === k?.provider);
+        return spec && !spec.supports_vision
+          ? { ...o, label: `${o.label} · 无视觉模型` }
+          : o;
+      }),
+    [keyOptions, keys, providers],
   );
 
   const reloadKeys = async () => {
@@ -420,10 +461,16 @@ export function SettingsPage() {
                 </Popconfirm>,
               ]}
             >
-              <span className="strayt-row">
+              <span
+                className="strayt-row"
+                style={{ flexWrap: "wrap", columnGap: "var(--tok-spaceMd-px)" }}
+              >
                 <strong>{p.name}</strong>
                 <span className="strayt-muted">
-                  文本 {p.text_model ?? "默认"} · 视觉 {p.vision_model ?? "—"}
+                  文本 {describeModel(p.text_provider_id, p.text_model, keys, providers, "text")}
+                </span>
+                <span className="strayt-muted">
+                  视觉 {describeModel(p.vision_provider_id, p.vision_model, keys, providers, "vision")}
                 </span>
               </span>
             </List.Item>
@@ -471,7 +518,7 @@ export function SettingsPage() {
         }}
         onOk={() => keyForm.submit()}
         confirmLoading={busy}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={keyForm} layout="vertical" onFinish={(v) => void submitKey(v)}>
           <Form.Item label="厂商" name="provider" rules={[{ required: true, message: "请选择厂商" }]}>
@@ -538,7 +585,7 @@ export function SettingsPage() {
         onCancel={() => setProfileModal(false)}
         onOk={() => profileForm.submit()}
         confirmLoading={busy}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={profileForm} layout="vertical" onFinish={(v) => void submitProfile(v)}>
           <Form.Item label="名称" name="name" rules={[{ required: true, message: "请输入名称" }]}>
@@ -574,11 +621,11 @@ export function SettingsPage() {
               }
             />
           </Form.Item>
-          <Form.Item label="视觉 Key（扫描件 OCR）" name="vision_key_id">
+          <Form.Item label="视觉 Key（图片 / 扫描件）" name="vision_key_id">
             <Select
               allowClear
-              placeholder="留空 = 用文本 Key"
-              options={keyOptions}
+              placeholder="留空 = 复用文本 Key（该厂商支持视觉时）"
+              options={visionKeyOptions}
               optionFilterProp="label"
               onChange={(v) => {
                 setVisionKeyId(v);
@@ -587,6 +634,20 @@ export function SettingsPage() {
               }}
             />
           </Form.Item>
+          {(() => {
+            const spec = providers.find((p) => p.key === visionKeyProvider);
+            if (!spec || spec.supports_vision) return null;
+            return (
+              <p
+                className="strayt-muted"
+                style={{ marginTop: "calc(-1 * var(--tok-spaceSm-px))" }}
+              >
+                {`${spec.display_name} 没有视觉模型：图片与扫描件抽取会失败。请换一家支持视觉的服务商`}
+                {"（千问 / 智谱 / 豆包 / 月之暗面 / 硅基流动 / OpenAI / Anthropic / Gemini），"}
+                或在下面手输自建端点的视觉模型名。
+              </p>
+            );
+          })()}
           <Form.Item label="视觉模型" name="vision_model">
             <AutoComplete
               allowClear
@@ -601,6 +662,13 @@ export function SettingsPage() {
               }
             />
           </Form.Item>
+          <p
+            className="strayt-muted"
+            style={{ marginTop: "calc(-1 * var(--tok-spaceSm-px))" }}
+          >
+            候选来自内置注册表（可能滞后于厂商上新）。deepseek-chat、qwen-max 这类是「最新版」
+            别名，会随厂商升级悄悄换版本；要锁死某个版本就手输带日期的完整型号。
+          </p>
           {textKeyId && visionKeyId && textKeyId !== visionKeyId ? (
             <p className="strayt-muted" style={{ marginTop: 0 }}>
               文本与视觉用了不同的 Key —— 加工时按各自通道分别取，正常。
@@ -617,7 +685,7 @@ export function SettingsPage() {
         okText="保存"
         cancelText="取消"
         confirmLoading={pwBusy}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={pwForm}

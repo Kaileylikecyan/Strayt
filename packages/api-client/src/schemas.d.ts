@@ -193,6 +193,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/{file_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 从回收站恢复文件
+         * @description 把软删的文件恢复成活行，并把实体从回收站搬回内容寻址路径。
+         *
+         *     项目本身在回收站时**拒绝**：恢复了也看不到，先恢复项目（否则用户以为没生效）。
+         */
+        post: operations["restore_file_api_v1_files__file_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/flashcards/{flashcard_id}/result": {
         parameters: {
             query?: never;
@@ -359,7 +381,8 @@ export interface paths {
         /** 阶段计划列表 */
         get: operations["list_plans_api_v1_plans_get"];
         put?: never;
-        post?: never;
+        /** 新建阶段计划 */
+        post: operations["create_plan_api_v1_plans_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -381,6 +404,24 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/plans/{plan_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** 删除阶段计划 */
+        delete: operations["delete_plan_api_v1_plans__plan_id__delete"];
+        options?: never;
+        head?: never;
+        /** 修改阶段计划 */
+        patch: operations["update_plan_api_v1_plans__plan_id__patch"];
         trace?: never;
     };
     "/api/v1/projects": {
@@ -535,6 +576,29 @@ export interface paths {
          */
         get: operations["get_mastery_stats_api_v1_projects__project_id__mastery_stats_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/model-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * 绑定/换绑模型档案（传 null 解绑）
+         * @description 图谱抽取按项目取 LLM 档案；创建项目时可绑，之后用这个入口改。
+         *
+         *     早期只有「创建时带上 api_profile_id」一条路，项目一旦建好就没地方绑定，
+         *     建任务时只会报「项目未绑定模型档案」，用户无从下手。
+         */
+        put: operations["bind_model_profile_api_v1_projects__project_id__model_profile_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1576,6 +1640,33 @@ export interface components {
             recited?: boolean | null;
         };
         /**
+         * PlanCreate
+         * @description 创建阶段计划：必须指明属于哪个项目（PATCH 不允许改项目）。
+         */
+        PlanCreate: {
+            /** Due Date */
+            due_date?: string | null;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order: number;
+            /**
+             * Status
+             * @default todo
+             * @enum {string}
+             */
+            status: "todo" | "doing" | "done";
+            /** Target Id */
+            target_id?: string | null;
+            /** Target Type */
+            target_type?: ("category" | "piece") | null;
+            /** Title */
+            title: string;
+        };
+        /**
          * PlanListOut
          * @description 阶段计划列表项：在 PlanOut 上附加相对参考日的派生字段。
          */
@@ -1617,6 +1708,49 @@ export interface components {
              */
             updated_at: string;
         };
+        /** PlanOut */
+        PlanOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Due Date */
+            due_date: string | null;
+            /** Id */
+            id: string;
+            /** Project Id */
+            project_id: string;
+            /** Sort Order */
+            sort_order: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "todo" | "doing" | "done";
+            /** Target Id */
+            target_id: string | null;
+            /** Target Type */
+            target_type: string | null;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** PlanPatch */
+        PlanPatch: {
+            /** Due Date */
+            due_date?: string | null;
+            /** Sort Order */
+            sort_order?: number | null;
+            /** Status */
+            status?: ("todo" | "doing" | "done") | null;
+            /** Title */
+            title?: string | null;
+        };
         /** ProjectCreate */
         ProjectCreate: {
             /** Api Profile Id */
@@ -1656,6 +1790,14 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /**
+         * ProjectProfileIn
+         * @description 给已有项目换绑/解绑模型档案（``None`` = 解绑）。
+         */
+        ProjectProfileIn: {
+            /** Api Profile Id */
+            api_profile_id?: string | null;
         };
         /**
          * SessionOut
@@ -1952,6 +2094,8 @@ export interface operations {
         parameters: {
             query: {
                 project_id: string;
+                /** @description 回收站视图：只列已删文件 */
+                include_deleted?: boolean;
             };
             header?: never;
             path?: never;
@@ -2061,6 +2205,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_file_api_v1_files__file_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileOut"];
                 };
             };
             /** @description Validation Error */
@@ -2403,6 +2578,39 @@ export interface operations {
             };
         };
     };
+    create_plan_api_v1_plans_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     daily_todos_api_v1_plans_daily_get: {
         parameters: {
             query?: {
@@ -2424,6 +2632,70 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_plan_api_v1_plans__plan_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_plan_api_v1_plans__plan_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plan_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanOut"];
                 };
             };
             /** @description Validation Error */
@@ -2843,6 +3115,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MasteryStatsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bind_model_profile_api_v1_projects__project_id__model_profile_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectProfileIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOut"];
                 };
             };
             /** @description Validation Error */

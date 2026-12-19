@@ -494,6 +494,53 @@ class TestParseDocumentDispatch:
         assert ei.value.kind == "no_parser"
 
 
+class TestImageParser:
+    def _image(self, tmp_path: Path, name: str = "a.png") -> Path:
+        from PIL import Image
+
+        p = tmp_path / name
+        Image.new("RGB", (64, 48), "white").save(p)
+        return p
+
+    def test_图片走视觉通道(self, tmp_path):
+        from app.parse import parse_document
+
+        p = self._image(tmp_path)
+        doc = parse_document(p)
+        assert doc.channel == "vision"
+        assert doc.page_count == 1
+        assert doc.blocks == []
+        assert doc.page_images == [str(p)]
+
+    def test_损坏图片报bad_image(self, tmp_path):
+        from app.parse import parse_document
+
+        p = tmp_path / "bad.png"
+        p.write_bytes(b"not a real png")
+        with pytest.raises(ParseError) as ei:
+            parse_document(p)
+        assert ei.value.kind == "bad_image"
+
+
+class TestPdfRaster:
+    @pytest.mark.skipif(not FIXTURE_PDF.exists(), reason="样板 PDF 不在本地")
+    def test_能数页并渲染出JPEG(self):
+        from app.parse.raster import pdf_page_count, render_pdf_page
+
+        assert pdf_page_count(FIXTURE_PDF) > 0
+        data, mime = render_pdf_page(FIXTURE_PDF, 0)
+        assert mime == "image/jpeg"
+        assert data.startswith(b"\xff\xd8"), "应是 JPEG 字节流"
+
+    def test_页号越界报错(self, tmp_path):
+        from app.parse.raster import render_pdf_page
+
+        p = tmp_path / "x.pdf"
+        p.write_bytes(b"%PDF-1.4\nbroken\n%%EOF\n")
+        with pytest.raises(ParseError):
+            render_pdf_page(p, 0)
+
+
 # --------------------------------------------------------------------------
 # 图谱分节切单元
 # --------------------------------------------------------------------------

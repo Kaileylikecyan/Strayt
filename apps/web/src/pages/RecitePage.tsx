@@ -354,8 +354,8 @@ const Cabin = ({
   timerRef.current = { limit: limitSec, left: secondsLeft };
 
   /** 揭示完成 = 该单元整段算背过，推进 last_pos 到单元末句之后（文档 F19.1/F19.3）。 */
-  const revealUnit = useCallback((auto: boolean) => {
-    const unit = reciteRef.current;
+  const revealUnit = useCallback((auto: boolean, target?: Unit) => {
+    const unit = target ?? reciteRef.current;
     if (!unit) return;
     setLastSpentSec(Math.max(timerRef.current.limit - timerRef.current.left, 0));
     setTimerPhase("revealed");
@@ -776,7 +776,7 @@ const unitHeader = (unit: Unit) => (
   );
 
 const renderUnit = (unit: Unit) => (
-    <div key={unit.index}>
+    <div key={unit.index} id={`recite-unit-${unit.index}`}>
       {unitHeader(unit)}
       {effectiveGranularity === "paragraph"
         ? renderParagraph(unit)
@@ -788,6 +788,57 @@ const renderUnit = (unit: Unit) => (
   const shownIdx = pinnedIdx ?? currentIdx;
   const visibleUnits =
     mode === "逐句递进" ? displayUnits.filter((u) => u.index === shownIdx) : displayUnits;
+
+  /** ←→ 导航：只移动显示指针，不改背诵进度（进度只由「揭示」推进）。 */
+  const goUnit = useCallback(
+    (delta: number) => {
+      const total = displayUnits.length;
+      if (total === 0) return;
+      const next = Math.min(Math.max(shownIdx + delta, 0), total - 1);
+      if (next === shownIdx) return;
+      setTimerPhase("idle");
+      setRevealedUnits(new Set());
+      setPinnedIdx(next);
+      // 整篇平铺时指针移动看不出变化，滚到对应单元给个反馈
+      document
+        .getElementById(`recite-unit-${next}`)
+        ?.scrollIntoView({ block: "start", behavior: "smooth" });
+    },
+    [displayUnits.length, shownIdx],
+  );
+
+  // §8.3 背诵舱快捷键（电脑端）：空格=揭示/下一单元，←→=上/下个单元，1/2/3=三档模式。
+  // 编辑弹窗/拆分弹窗打开时不拦截，否则空格会同时触发「保存」和「揭示」。
+  useEffect(() => {
+    if (editing || splitOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el?.closest("input, textarea, select, [contenteditable='true']")) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (mode === "对照阅读") {
+          goUnit(1);
+          return;
+        }
+        const unit = displayUnits[shownIdx];
+        if (!unit) return;
+        if (revealedUnits.has(unit.index) || timerPhase === "revealed") goUnit(1);
+        else revealUnit(false, unit);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        goUnit(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        goUnit(1);
+      } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+        setMode(MODES[Number(e.key) - 1]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editing, splitOpen, mode, displayUnits, shownIdx, revealedUnits, timerPhase, revealUnit, goUnit]);
 
   return (
     <div>
@@ -881,6 +932,10 @@ const renderUnit = (unit: Unit) => (
         {visibleUnits.map((u) => renderUnit(u))}
         {visibleUnits.length === 0 ? <Empty description="这篇目还没有可背诵的句子。" /> : null}
       </div>
+
+      <p className="strayt-muted" style={{ marginTop: "var(--tok-spaceMd-px)" }}>
+        快捷键：空格 = 揭示 / 下一单元 · ← → = 上 / 下个单元 · 1 / 2 / 3 = 切换模式
+      </p>
 
       <Modal
         open={editing !== null}

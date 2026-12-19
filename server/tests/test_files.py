@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from app.db.models import File as FileRow
+from app.storage.local import get_storage
+
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "daoyouci.pdf"
 
 
-def _proj(client, auth) -> str:
+def _proj(client, auth, name: str = "上传测试") -> str:
     return client.post(
-        "/api/v1/projects", headers=auth, json={"name": "上传测试", "type": "recite"}
+        "/api/v1/projects", headers=auth, json={"name": name, "type": "recite"}
     ).json()["id"]
 
 
@@ -60,8 +63,8 @@ def test_sha_dedup_is_per_project(client, auth) -> None:
     **别的项目**的行，随后建任务就 409「文件不属于该项目」。
     """
     data = FIXTURE.read_bytes()
-    p1 = _proj(client, auth)
-    p2 = _proj(client, auth)
+    p1 = _proj(client, auth, "去重一")
+    p2 = _proj(client, auth, "去重二")
 
     a = client.post(
         f"/api/v1/files?project_id={p1}",
@@ -92,6 +95,92 @@ def test_sha_dedup_is_per_project(client, auth) -> None:
         assert r.status_code == 201, r.text
 
 
+def test_reupload_after_delete_resurrects_row(client, auth) -> None:
+    """删掉资料后再传同一份：必须复活旧行，否则「上传成功但列表空白」。
+
+    ``(project_id, sha256)`` 唯一键决定同内容只能有一行。早期 ``_attach_file``
+    不看 ``deleted_at``，直接把软删行原样返回，列表接口按 ``deleted_at IS NULL``
+    过滤后什么都看不到，用户会反复重传（每次 201 成功）。
+    """
+    p = _proj(client, auth)
+    data = FIXTURE.read_bytes()
+    first = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("daoyouci.pdf", data, "application/pdf")},
+    ).json()
+
+    assert client.delete(f"/api/v1/files/{first['id']}", headers=auth).status_code == 204
+    assert client.get("/api/v1/files", headers=auth, params={"project_id": p}).json() == []
+
+    again = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("daoyouci.pdf", data, "application/pdf")},
+    )
+    assert again.status_code == 201, again.text
+    body = again.json()
+    assert body["id"] == first["id"], "唯一键决定只能复用旧行"
+    assert body["deleted_at"] is None, "重传必须清掉 deleted_at"
+
+    listed = client.get("/api/v1/files", headers=auth, params={"project_id": p}).json()
+    assert [f["id"] for f in listed] == [first["id"]], "重传后资料列表应能看到"
+
+
+def test_delete_then_restore_moves_entity(client, auth, db_session) -> None:
+    """软删必须把实体搬进回收站，恢复必须搬回原位（否则「可恢复」是空话）。"""
+    p = _proj(client, auth)
+    data = FIXTURE.read_bytes()
+    f = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("daoyouci.pdf", data, "application/pdf")},
+    ).json()
+
+    row = db_session.get(FileRow, f["id"])
+    st = get_storage()
+    entity = st.abs_path(row.server_path)
+    assert entity.exists()
+
+    assert client.delete(f"/api/v1/files/{f['id']}", headers=auth).status_code == 204
+    assert not entity.exists(), "删文件必须把实体搬出 storage"
+    # 换新事务再读：MySQL 默认 REPEATABLE READ，同一事务里的 expire 读不到别的连接的提交
+    db_session.rollback()
+    assert db_session.get(FileRow, f["id"]).recycle_path
+
+    live = client.get("/api/v1/files", headers=auth, params={"project_id": p}).json()
+    assert live == []
+    trash = client.get(
+        "/api/v1/files", headers=auth, params={"project_id": p, "include_deleted": "true"}
+    ).json()
+    assert [x["id"] for x in trash] == [f["id"]]
+
+    r = client.post(f"/api/v1/files/{f['id']}/restore", headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted_at"] is None
+    assert entity.exists(), "恢复必须把实体搬回内容寻址路径"
+
+    db_session.rollback()
+    assert db_session.get(FileRow, f["id"]).recycle_path is None
+    live = client.get("/api/v1/files", headers=auth, params={"project_id": p}).json()
+    assert [x["id"] for x in live] == [f["id"]]
+
+
+def test_restore_file_in_deleted_project_rejected(client, auth) -> None:
+    """项目在回收站时先恢复项目：否则文件恢复了界面也看不到。"""
+    p = _proj(client, auth)
+    f = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("a.pdf", b"%PDF-1.4\nrestore me\n%%EOF\n", "application/pdf")},
+    ).json()
+
+    assert client.delete(f"/api/v1/projects/{p}", headers=auth).status_code == 204
+    r = client.post(f"/api/v1/files/{f['id']}/restore", headers=auth)
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "not_found"
+
+
 def test_reject_unsupported_extension(client, auth) -> None:
     p = _proj(client, auth)
     r = client.post(
@@ -101,6 +190,35 @@ def test_reject_unsupported_extension(client, auth) -> None:
     )
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "validation"
+
+
+def test_upload_image_marks_vision_channel(client, auth) -> None:
+    """图片没有文本层：上传即标成 vision，图谱任务据此选视觉模型。"""
+    from io import BytesIO
+
+    from PIL import Image
+
+    p = _proj(client, auth)
+    buf = BytesIO()
+    Image.new("RGB", (48, 32), "white").save(buf, format="PNG")
+    data = buf.getvalue()
+    r = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("mindmap.png", data, "image/png")},
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["parse_channel"] == "vision"
+
+    # 同一份内容重新上传（哪怕换了文件名）仍应保持视觉通道
+    again = client.post(
+        f"/api/v1/files?project_id={p}",
+        headers=auth,
+        files={"file": ("copy.png", data, "image/png")},
+    )
+    assert again.status_code == 201
+    assert again.json()["id"] == r.json()["id"]
+    assert again.json()["parse_channel"] == "vision"
 
 
 def test_chunked_upload_resume_and_verify(client, auth) -> None:

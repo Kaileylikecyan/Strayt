@@ -1105,6 +1105,55 @@ components:
       - client_ts
       title: PieceProgressIn
       type: object
+    PlanCreate:
+      description: 创建阶段计划：必须指明属于哪个项目（PATCH 不允许改项目）。
+      properties:
+        due_date:
+          anyOf:
+          - format: date
+            type: string
+          - type: 'null'
+          title: Due Date
+        project_id:
+          maxLength: 32
+          minLength: 1
+          title: Project Id
+          type: string
+        sort_order:
+          default: 0
+          title: Sort Order
+          type: integer
+        status:
+          default: todo
+          enum:
+          - todo
+          - doing
+          - done
+          title: Status
+          type: string
+        target_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Id
+        target_type:
+          anyOf:
+          - enum:
+            - category
+            - piece
+            type: string
+          - type: 'null'
+          title: Target Type
+        title:
+          maxLength: 255
+          minLength: 1
+          title: Title
+          type: string
+      required:
+      - title
+      - project_id
+      title: PlanCreate
+      type: object
     PlanListOut:
       description: 阶段计划列表项：在 PlanOut 上附加相对参考日的派生字段。
       properties:
@@ -1173,6 +1222,95 @@ components:
       - updated_at
       title: PlanListOut
       type: object
+    PlanOut:
+      properties:
+        created_at:
+          format: date-time
+          title: Created At
+          type: string
+        due_date:
+          anyOf:
+          - format: date
+            type: string
+          - type: 'null'
+          title: Due Date
+        id:
+          title: Id
+          type: string
+        project_id:
+          title: Project Id
+          type: string
+        sort_order:
+          title: Sort Order
+          type: integer
+        status:
+          enum:
+          - todo
+          - doing
+          - done
+          title: Status
+          type: string
+        target_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Id
+        target_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Type
+        title:
+          title: Title
+          type: string
+        updated_at:
+          format: date-time
+          title: Updated At
+          type: string
+      required:
+      - id
+      - project_id
+      - title
+      - due_date
+      - status
+      - target_type
+      - target_id
+      - sort_order
+      - created_at
+      - updated_at
+      title: PlanOut
+      type: object
+    PlanPatch:
+      properties:
+        due_date:
+          anyOf:
+          - format: date
+            type: string
+          - type: 'null'
+          title: Due Date
+        sort_order:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Sort Order
+        status:
+          anyOf:
+          - enum:
+            - todo
+            - doing
+            - done
+            type: string
+          - type: 'null'
+          title: Status
+        title:
+          anyOf:
+          - maxLength: 255
+            minLength: 1
+            type: string
+          - type: 'null'
+          title: Title
+      title: PlanPatch
+      type: object
     ProjectCreate:
       properties:
         api_profile_id:
@@ -1237,6 +1375,16 @@ components:
       - created_at
       - updated_at
       title: ProjectOut
+      type: object
+    ProjectProfileIn:
+      description: 给已有项目换绑/解绑模型档案（``None`` = 解绑）。
+      properties:
+        api_profile_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Api Profile Id
+      title: ProjectProfileIn
       type: object
     SessionOut:
       description: '登录/创建口令成功后下发的会话令牌。
@@ -1555,6 +1703,15 @@ paths:
         schema:
           title: Project Id
           type: string
+      - description: 回收站视图：只列已删文件
+        in: query
+        name: include_deleted
+        required: false
+        schema:
+          default: false
+          description: 回收站视图：只列已删文件
+          title: Include Deleted
+          type: boolean
       responses:
         '200':
           content:
@@ -1650,6 +1807,36 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
           description: Validation Error
       summary: 下载原始文件（出处回看二期用）
+      tags:
+      - 文件
+  /api/v1/files/{file_id}/restore:
+    post:
+      description: '把软删的文件恢复成活行，并把实体从回收站搬回内容寻址路径。
+
+
+        项目本身在回收站时**拒绝**：恢复了也看不到，先恢复项目（否则用户以为没生效）。'
+      operationId: restore_file_api_v1_files__file_id__restore_post
+      parameters:
+      - in: path
+        name: file_id
+        required: true
+        schema:
+          title: File Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: 从回收站恢复文件
       tags:
       - 文件
   /api/v1/flashcards/{flashcard_id}/result:
@@ -1988,6 +2175,30 @@ paths:
       summary: 阶段计划列表
       tags:
       - 学习路径
+    post:
+      operationId: create_plan_api_v1_plans_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanCreate'
+        required: true
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: 新建阶段计划
+      tags:
+      - 学习路径
   /api/v1/plans/daily:
     get:
       operationId: daily_todos_api_v1_plans_daily_get
@@ -2019,6 +2230,59 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
           description: Validation Error
       summary: 每日待办聚合
+      tags:
+      - 学习路径
+  /api/v1/plans/{plan_id}:
+    delete:
+      operationId: delete_plan_api_v1_plans__plan_id__delete
+      parameters:
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          title: Plan Id
+          type: string
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: 删除阶段计划
+      tags:
+      - 学习路径
+    patch:
+      operationId: update_plan_api_v1_plans__plan_id__patch
+      parameters:
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          title: Plan Id
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanPatch'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: 修改阶段计划
       tags:
       - 学习路径
   /api/v1/projects:
@@ -2415,6 +2679,44 @@ paths:
       summary: 掌握度统计
       tags:
       - 知识图谱
+  /api/v1/projects/{project_id}/model-profile:
+    put:
+      description: '图谱抽取按项目取 LLM 档案；创建项目时可绑，之后用这个入口改。
+
+
+        早期只有「创建时带上 api_profile_id」一条路，项目一旦建好就没地方绑定，
+
+        建任务时只会报「项目未绑定模型档案」，用户无从下手。'
+      operationId: bind_model_profile_api_v1_projects__project_id__model_profile_put
+      parameters:
+      - in: path
+        name: project_id
+        required: true
+        schema:
+          title: Project Id
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectProfileIn'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: 绑定/换绑模型档案（传 null 解绑）
+      tags:
+      - 项目
   /api/v1/projects/{project_id}/pieces:
     get:
       operationId: list_pieces_api_v1_projects__project_id__pieces_get

@@ -21,6 +21,7 @@ import type {
   PairOut,
   PieceOut,
   PlanListOut,
+  PlanOut,
   ProjectOut,
   UploadSessionCreate,
   UploadSessionOut,
@@ -34,6 +35,7 @@ export type {
   ApiKeyOut,
   ApiKeyProbeIn,
   PlanListOut,
+  PlanOut,
   GoalOut,
   DailyTodos,
   FileOut,
@@ -55,13 +57,18 @@ export type {
 // ---------------------------------------------------------------------------
 // 项目（F4/F5/F22 目标）
 // ---------------------------------------------------------------------------
-export async function listProjects(client: StraytApiClient): Promise<ProjectOut[]> {
-  return client.request<ProjectOut[]>("/api/v1/projects");
+export async function listProjects(
+  client: StraytApiClient,
+  includeDeleted = false,
+): Promise<ProjectOut[]> {
+  return client.request<ProjectOut[]>("/api/v1/projects", {
+    query: includeDeleted ? { include_deleted: "true" } : undefined,
+  });
 }
 
 export async function createProject(
   client: StraytApiClient,
-  body: { name: string; type: "graph" | "recite" },
+  body: { name: string; type: "graph" | "recite"; api_profile_id?: string | null },
 ): Promise<ProjectOut> {
   return client.request<ProjectOut>("/api/v1/projects", { method: "POST", body });
 }
@@ -77,8 +84,26 @@ export async function renameProject(
   });
 }
 
+export async function setProjectProfile(
+  client: StraytApiClient,
+  projectId: string,
+  apiProfileId: string | null,
+): Promise<ProjectOut> {
+  return client.request<ProjectOut>(`/api/v1/projects/${projectId}/model-profile`, {
+    method: "PUT",
+    body: { api_profile_id: apiProfileId },
+  });
+}
+
 export async function deleteProject(client: StraytApiClient, projectId: string): Promise<void> {
   await client.request<void>(`/api/v1/projects/${projectId}`, { method: "DELETE" });
+}
+
+export async function restoreProject(
+  client: StraytApiClient,
+  projectId: string,
+): Promise<ProjectOut> {
+  return client.request<ProjectOut>(`/api/v1/projects/${projectId}/restore`, { method: "POST" });
 }
 
 export async function getGoal(
@@ -86,6 +111,17 @@ export async function getGoal(
   projectId: string,
 ): Promise<GoalOut> {
   return client.request<GoalOut>(`/api/v1/projects/${projectId}/goal`);
+}
+
+export async function putGoal(
+  client: StraytApiClient,
+  projectId: string,
+  examDate: string,
+): Promise<GoalOut> {
+  return client.request<GoalOut>(`/api/v1/projects/${projectId}/goal`, {
+    method: "PUT",
+    body: { exam_date: examDate },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +213,43 @@ export async function listPlans(
   });
 }
 
+export interface PlanCreateIn {
+  project_id: string;
+  title: string;
+  due_date?: string | null;
+  status?: "todo" | "doing" | "done";
+  target_type?: "category" | "piece" | null;
+  target_id?: string | null;
+  sort_order?: number;
+}
+
+export interface PlanPatchIn {
+  title?: string;
+  /** 显式传 null = 清空到期日 */
+  due_date?: string | null;
+  status?: "todo" | "doing" | "done";
+  sort_order?: number;
+}
+
+export async function createPlan(
+  client: StraytApiClient,
+  body: PlanCreateIn,
+): Promise<PlanOut> {
+  return client.request<PlanOut>("/api/v1/plans", { method: "POST", body });
+}
+
+export async function updatePlan(
+  client: StraytApiClient,
+  planId: string,
+  body: PlanPatchIn,
+): Promise<PlanOut> {
+  return client.request<PlanOut>(`/api/v1/plans/${planId}`, { method: "PATCH", body });
+}
+
+export async function deletePlan(client: StraytApiClient, planId: string): Promise<void> {
+  await client.request<void>(`/api/v1/plans/${planId}`, { method: "DELETE" });
+}
+
 export async function dailyTodos(client: StraytApiClient, day?: string): Promise<DailyTodos> {
   return client.request<DailyTodos>("/api/v1/plans/daily", { query: { day } });
 }
@@ -247,9 +320,10 @@ export async function listProviders(client: StraytApiClient): Promise<ProviderOu
 export async function listFiles(
   client: StraytApiClient,
   projectId: string,
+  includeDeleted = false,
 ): Promise<FileOut[]> {
   return client.request<FileOut[]>("/api/v1/files", {
-    query: { project_id: projectId },
+    query: { project_id: projectId, include_deleted: includeDeleted ? "true" : undefined },
   });
 }
 
@@ -264,6 +338,10 @@ export async function uploadFile(
 
 export async function deleteFile(client: StraytApiClient, fileId: string): Promise<void> {
   await client.raw<void>(`/api/v1/files/${fileId}`, "DELETE");
+}
+
+export async function restoreFile(client: StraytApiClient, fileId: string): Promise<FileOut> {
+  return client.request<FileOut>(`/api/v1/files/${fileId}/restore`, { method: "POST" });
 }
 
 export async function createUploadSession(
@@ -391,6 +469,11 @@ export interface GraphCategoryOut {
 export interface GraphQuoteOut {
   text: string | null;
   page: number | null;
+  para: number | null;
+  /** 引文来源文件；出处回看用它拉原始文件（F14）。 */
+  file_id: string | null;
+  /** 来源文件名，抽屉里显示「出处：xxx.pdf · 第 N 页」。 */
+  file_name: string | null;
 }
 
 export interface GraphNodeOut {

@@ -772,12 +772,13 @@ class Test辅助:
 
 
 class Test解析前置条件:
-    def test_should_reject_vision_channel(self, project_id):
+    def test_should_reject_vision_channel_for_recite(self, project_id):
+        """背诵项目必须有文本层：视觉资料要明确报错，而不是静默产出 0 篇。"""
         with Session(_engine()) as s:
             s.get(File, FILE_ID).parse_channel = "vision"
             s.commit()
             f = s.get(File, FILE_ID)
-            with pytest.raises(NotImplementedError, match="OCR"):
+            with pytest.raises(ParseError, match="文本层"):
                 E.build_plan(s, f)
 
     def test_should_reject_missing_file_on_disk(self, project_id):
