@@ -511,6 +511,8 @@ export interface GraphDraftNode {
   summary: string;
   quote: string;
   loc_page: number;
+  /** 引文命中的块序号（0 起）；旧草稿 / 视觉通道缺失，按 undefined 处理。 */
+  loc_para?: number | null;
   category_key: string;
   links: Array<{ to: string; reason?: string }>;
   edited?: boolean;

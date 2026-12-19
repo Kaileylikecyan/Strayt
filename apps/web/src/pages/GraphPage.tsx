@@ -34,10 +34,16 @@ import type {
   FlashcardOut,
   GraphBody,
   GraphDraftBody,
+  GraphDraftNode,
   GraphNodeOut,
   MasteryStatsOut,
 } from "@strayt/api-client";
 import { useApp } from "../store";
+import {
+  isTextSource,
+  sourceLocationText,
+  sourcePreviewUrl,
+} from "./graphSource";
 
 const MASTERY_ORDER = ["no", "mid", "yes"] as const;
 const MASTERY_LABEL: Record<string, string> = { no: "未掌握", mid: "掌握中", yes: "已掌握" };
@@ -85,15 +91,7 @@ function sourceMime(name: string | null): string | null {
   return SOURCE_MIME[ext] ?? null;
 }
 
-interface DraftNode {
-  key: string;
-  name: string;
-  summary: string;
-  quote: string;
-  loc_page: number;
-  category_key: string;
-  edited?: boolean;
-}
+interface DraftNode extends GraphDraftNode {}
 
 export function GraphPage({ initialProjectId }: { initialProjectId?: string }) {
   const { snapshot } = useApp();
@@ -636,9 +634,7 @@ function NodeDrawer({
   const [mastery, setMastery] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [opening, setOpening] = useState(false);
-  const [source, setSource] = useState<{ url: string; name: string; page: number | null } | null>(
-    null,
-  );
+  const [source, setSource] = useState<{ url: string; name: string; label: string } | null>(null);
   const sourceUrl = useRef<string | null>(null);
 
   useEffect(() => {
@@ -657,8 +653,12 @@ function NodeDrawer({
   if (!node) return null;
 
   const quote = node.quote;
-  /** 第 N 页在库中是 0 起，PDF 查看器的 `#page=` 是 1 起。 */
-  const pageNo = quote?.page != null ? quote.page + 1 : null;
+  /** 出处标注：PDF 显示「第 N 页 · 第 M 段」，纯文本只显示段号。 */
+  const locationText = sourceLocationText(
+    quote?.page,
+    quote?.para,
+    isTextSource(quote?.file_name ?? null),
+  );
 
   const releaseSource = () => {
     if (sourceUrl.current) URL.revokeObjectURL(sourceUrl.current);
@@ -674,13 +674,23 @@ function NodeDrawer({
       // blob 只会存盘、不会渲染；按扩展名改写成可预览类型后 iframe 才能显示 PDF。
       const mime = sourceMime(quote.file_name) ?? blob.type;
       const typed = blob.type === mime ? blob : blob.slice(0, blob.size, mime);
+      // 纯文本要做段级高亮，得先拿到原文按空行切段；PDF 走查看器的 #page 即可。
+      // 读失败不阻断打开原文——降级为不高亮。
+      let rawText: string | null = null;
+      if (isTextSource(quote.file_name)) {
+        try {
+          rawText = await typed.text();
+        } catch {
+          rawText = null;
+        }
+      }
       releaseSource();
       const url = URL.createObjectURL(typed);
       sourceUrl.current = url;
       setSource({
-        url: pageNo ? `${url}#page=${pageNo}` : url,
+        url: sourcePreviewUrl(url, quote.file_name, quote.page, quote.para, rawText),
         name: quote.file_name ?? "原始文件",
-        page: pageNo,
+        label: locationText,
       });
     } catch (err) {
       message.error(`打开原文失败：${(err as Error).message}`);
@@ -734,10 +744,10 @@ function NodeDrawer({
                   style={{ padding: 0, height: "auto" }}
                 >
                   出处：{quote.file_name ?? "原文件"}
-                  {pageNo ? ` · 第 ${pageNo} 页` : ""}
+                  {locationText ? ` · ${locationText}` : ""}
                 </Button>
-              ) : pageNo ? (
-                <span>出处：第 {pageNo} 页</span>
+              ) : locationText ? (
+                <span>出处：{locationText}</span>
               ) : (
                 <span>出处：原始文件已删除，无法回看</span>
               )}
@@ -776,7 +786,7 @@ function NodeDrawer({
 
       <Modal
         open={!!source}
-        title={source ? `原文：${source.name}${source.page ? ` · 第 ${source.page} 页` : ""}` : "原文"}
+        title={source ? `原文：${source.name}${source.label ? ` · ${source.label}` : ""}` : "原文"}
         onCancel={closeSource}
         footer={null}
         width="85%"
@@ -904,7 +914,11 @@ function DraftModal({
                     <div>
                       <div style={{ fontWeight: 600 }}>{node.name}</div>
                       <div className="strayt-muted">{truncate(node.summary, 48)}</div>
-                      {node.loc_page ? <div className="strayt-muted">第 {node.loc_page} 页</div> : null}
+                      {sourceLocationText(node.loc_page, node.loc_para, false) ? (
+                        <div className="strayt-muted">
+                          {sourceLocationText(node.loc_page, node.loc_para, false)}
+                        </div>
+                      ) : null}
                     </div>
                     <div className="strayt-row" style={{ gap: "var(--tok-spaceXs-px)" }}>
                       <Select

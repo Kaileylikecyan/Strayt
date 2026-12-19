@@ -368,6 +368,16 @@ class Test视觉抽取:
         assert "图片" in p.calls[0][0].content
 
     @pytest.mark.asyncio
+    async def test_should_keep_piece_page_and_empty_para_for_vision(self):
+        """A-7 兜底：图片无文本层时篇级页号原样带回，段号留空。"""
+        p = FakeVisionProvider(_payload(nodes=[_node(quote="图里写着的原文")]))
+        gu = await GraphExtractor(p).extract_image_async(
+            b"\xff\xd8fake-jpeg", mime="image/jpeg", title="扫描页", loc_page=7
+        )
+        assert gu.nodes[0].loc_page == 7
+        assert gu.nodes[0].loc_para is None
+
+    @pytest.mark.asyncio
     async def test_should_reject_empty_image(self):
         from app.graph.extract import GraphError
 
