@@ -54,6 +54,31 @@ def _dnode(key: str) -> GraphDraftNode:
     )
 
 
+class Test合并坐标:
+    def test_should_use_node_level_coordinates_over_unit_page(self):
+        node = _node(0)
+        node.loc_page = 7
+        node.loc_para = 3
+        draft = merge_units([(0, _unit(loc_page=1, nodes=[node]))])
+        assert draft.nodes[0].loc_page == 7
+        assert draft.nodes[0].loc_para == 3
+
+    def test_should_fall_back_to_unit_page_for_old_drafts(self):
+        """老草稿节点没有坐标：仍按篇级页号展示，段号留空。"""
+        draft = merge_units([(0, _unit(loc_page=5, nodes=[_node(0)]))])
+        assert draft.nodes[0].loc_page == 5
+        assert draft.nodes[0].loc_para is None
+
+    def test_should_roundtrip_and_keep_coordinates_through_edits(self):
+        node = _node(0)
+        node.loc_page, node.loc_para = 7, 3
+        draft = merge_units([(0, _unit(nodes=[node]))])
+        again = GraphDraft.from_dict(draft.to_dict())
+        assert (again.nodes[0].loc_page, again.nodes[0].loc_para) == (7, 3)
+        edited, _ = apply_edits(again, edits={"u000:n00": {"name": "改名"}})
+        assert (edited.nodes[0].loc_page, edited.nodes[0].loc_para) == (7, 3)
+
+
 class Test合并:
     def test_should_build_global_keys_in_unit_order(self):
         draft = merge_units(

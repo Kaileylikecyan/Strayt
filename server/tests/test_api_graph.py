@@ -27,6 +27,7 @@ DRAFT = {
             "summary": "水网是城市命脉",
             "quote": "城市的淋巴系统和命脉，就是密布的水网。",
             "loc_page": 4,
+            "loc_para": 2,
             "category_key": "c000",
             "links": [{"to": "u000:n01", "reason": "同为城市结构"}],
             "edited": False,
@@ -274,6 +275,8 @@ class Test确认:
         # 出处回看要能定位到原文件：quote 必须带 file_id（F14）
         assert all(n["quote"]["file_id"] for n in g["nodes"])
         assert {n["quote"]["file_name"] for n in g["nodes"]} == {"a.pdf"}
+        # A-5：块级定位随引文一起返回；老草稿/视觉通道的 para 为 null，不能报错
+        assert {n["name"]: n["quote"]["para"] for n in g["nodes"]} == {"水网": 2, "航运": None}
         assert len(g["edges"]) == 1
         assert g["edges"][0]["from_node"] != g["edges"][0]["to_node"]
 

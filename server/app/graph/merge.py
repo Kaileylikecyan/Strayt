@@ -53,6 +53,9 @@ class GraphDraftNode:
     #: 篇内边：[(目标节点 key, 关联依据)]
     links: list[tuple[str, str]] = field(default_factory=list)
     edited: bool = False
+    #: 引文命中的篇内块序号（0 起）。``loc_page`` 是节点级页号，优先于篇级页号；
+    #: 两者都可能为 None（老草稿 / 视觉通道），落库与前端按此降级。
+    loc_para: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -65,6 +68,7 @@ class GraphDraftNode:
             "category_key": self.category_key,
             "links": [{"to": to, "reason": r} for to, r in self.links],
             "edited": self.edited,
+            "loc_para": self.loc_para,
         }
 
     @classmethod
@@ -84,6 +88,11 @@ class GraphDraftNode:
             category_key=str(data["category_key"]),
             links=links,
             edited=bool(data.get("edited", False)),
+            loc_para=(
+                int(data["loc_para"])
+                if data.get("loc_para") is not None and str(data["loc_para"]).lstrip("-").isdigit()
+                else None
+            ),
         )
 
 
@@ -175,8 +184,10 @@ def merge_units(
                     weight=n.weight,
                     summary=n.summary,
                     quote=n.quote,
-                    loc_page=unit.loc_page,
+                    # 引文命中块有自己的页号时优先用它；没有则退回篇级页号。
+                    loc_page=n.loc_page if n.loc_page is not None else unit.loc_page,
                     category_key=_cat_key(draft, cat_name),
+                    loc_para=n.loc_para,
                 )
             )
             local_keys.append(key)
@@ -298,6 +309,7 @@ def apply_edits(
                 category_key=cat_key,
                 links=list(n.links),
                 edited=edited or n.edited,
+                loc_para=n.loc_para,
             )
         )
 

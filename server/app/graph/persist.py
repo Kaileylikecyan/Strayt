@@ -77,8 +77,9 @@ def save_graph(
         db.flush()
         node_id_of[n.key] = node.id
 
-    # 2) 引文：每节点一条（模型只给一条 quote）。``page`` 用篇起始页（P1 精度），
-    #    ``para`` 记篇内序号，先保证出处可回看定位到篇，页内精确定位二期再细化。
+    # 2) 引文：每节点一条（模型只给一条 quote）。``page`` 优先用引文命中块的
+    #    页号，``para`` 记篇内 0 起块序号；老草稿 / 视觉通道没有坐标时 page
+    #    退回篇级页号、para 留 NULL，客户端据此降级显示。
     for n in draft.nodes:
         quote_text = _clamp(n.quote, 800)
         if not quote_text:
@@ -90,7 +91,7 @@ def save_graph(
                 quote_text=quote_text,
                 file_id=file_id,
                 page=n.loc_page or None,
-                para=None,
+                para=n.loc_para,
                 sort_order=0,
             )
         )

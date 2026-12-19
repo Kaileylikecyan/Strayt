@@ -575,3 +575,32 @@ class TestGraphUnits:
 
         units = _graph_units("=====  图 A  =====\n正文\n", "x")
         assert units[0].title == "图 A"
+
+    def test_带坐标正文按节切片并保留页号(self):
+        from app.jobs.engine import _graph_units
+        from app.parse.base import TextBlock
+
+        blocks = [
+            TextBlock("===== 第一篇 =====\n甲句。", page=0, order=0),
+            TextBlock("===== 第二篇 =====\n乙句。", page=2, order=1),
+        ]
+        text = "\n".join(b.text for b in blocks)  # ParsedDoc.raw_text() 的形状
+        units = _graph_units(text, "x", blocks=blocks)
+        assert [u.zh for u in units] == ["甲句。", "乙句。"]
+        assert [u.page for u in units] == [0, 2]
+        assert [u.source_blocks[0].text for u in units] == ["甲句。", "乙句。"]
+        assert [u.source_blocks[0].order for u in units] == [0, 1]
+        # 节标题不属于正文：引文核对的块里不能混进标题
+        assert all("====" not in b.text for u in units for b in u.source_blocks)
+
+    def test_无标题时整篇坐标仍完整(self):
+        from app.jobs.engine import _graph_units
+        from app.parse.base import TextBlock
+
+        blocks = [
+            TextBlock("第一段正文。", page=1, order=0),
+            TextBlock("第二段正文。", page=1, order=1),
+        ]
+        units = _graph_units("\n".join(b.text for b in blocks), "x", blocks=blocks)
+        assert len(units) == 1
+        assert [b.page for b in units[0].source_blocks] == [1, 1]

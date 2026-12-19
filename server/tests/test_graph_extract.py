@@ -29,6 +29,7 @@ from app.llm.base import (
     LLMProvider,
     Usage,
 )
+from app.parse.base import TextBlock
 
 SRC = (
     "上海是一座依水而兴的城市。黄浦江穿城而过，把市区一分为二。\n\n"
@@ -103,8 +104,10 @@ def _payload(**extra) -> str:
     )
 
 
-async def _extract(p, text: str = SRC, **kw) -> GraphUnit:
-    return await GraphExtractor(p, **kw).extract_async(text, title="上海概况", loc_page=3)
+async def _extract(p, text: str = SRC, *, blocks=None, **kw) -> GraphUnit:
+    return await GraphExtractor(p, **kw).extract_async(
+        text, title="上海概况", loc_page=3, blocks=blocks
+    )
 
 
 class Test正常路径:
@@ -116,9 +119,44 @@ class Test正常路径:
         assert gu.loc_page == 3
         assert len(gu.nodes) == 1
         assert gu.nodes[0].quote in SRC
+        assert gu.nodes[0].loc_page == 3  # 没有 blocks 时退回篇级页号
+        assert gu.nodes[0].loc_para is None
         assert gu.categories == ["上海概况"]
         assert gu.usage.prompt_tokens == 100
         assert gu.usage.completion_tokens == 20
+
+    @pytest.mark.asyncio
+    async def test_should_locate_quote_page_and_block(self):
+        """带坐标的正文：引文命中第 2 页第 3 块 → loc_page=1, loc_para=2。"""
+        blocks = [
+            TextBlock(
+                "上海是一座依水而兴的城市。黄浦江穿城而过，把市区一分为二。", page=0, order=0
+            ),
+            TextBlock("这一页没有命中任何引文。", page=0, order=1),
+            TextBlock(
+                "城市的淋巴系统和命脉，就是密布的水网。自开埠以来，航运与贸易在此交汇。",
+                page=1,
+                order=2,
+            ),
+        ]
+        text = "\n\n".join(b.text for b in blocks)
+        p = FakeProvider([_payload()])
+        gu = await _extract(p, text=text, blocks=blocks)
+        assert len(gu.nodes) == 1
+        assert (gu.nodes[0].loc_page, gu.nodes[0].loc_para) == (1, 2)
+
+        # 提示词仍然是纯文本，坐标不能泄露给模型（模型碰不到坐标）
+        prompt = p.calls[0][-1].content
+        assert "page" not in prompt and "order" not in prompt
+
+    @pytest.mark.asyncio
+    async def test_should_locate_quote_with_fullwidth_punctuation(self):
+        """全角/半角归一化既要能让引文通过核对，也要能命中块坐标。"""
+        blocks = [TextBlock("上海的水网，就是城市命脉。", page=4, order=0)]
+        p = FakeProvider([_payload(nodes=[_node(quote="上海的水网,就是城市命脉.")])])
+        gu = await _extract(p, text=blocks[0].text, blocks=blocks)
+        assert len(gu.nodes) == 1
+        assert (gu.nodes[0].loc_page, gu.nodes[0].loc_para) == (4, 0)
 
     @pytest.mark.asyncio
     async def test_should_tolerate_code_fence_and_prose(self):
@@ -279,13 +317,32 @@ class Test图节点序列化:
             title="t",
             loc_page=2,
             categories=["a"],
-            nodes=[GraphNodeDraft(name="n", weight=3, category_index=0, summary="s", quote="q")],
+            nodes=[
+                GraphNodeDraft(
+                    name="n",
+                    weight=3,
+                    category_index=0,
+                    summary="s",
+                    quote="q",
+                    loc_page=6,
+                    loc_para=2,
+                )
+            ],
             usage=Usage(prompt_tokens=1, completion_tokens=2),
         )
         again = GraphUnit.from_dict(gu.to_dict())
         assert again.title == gu.title
         assert again.loc_page == 2
         assert again.nodes[0].name == "n"
+        assert (again.nodes[0].loc_page, again.nodes[0].loc_para) == (6, 2)
+
+        # 老草稿没有坐标键：能打开，坐标留空
+        old = gu.to_dict()
+        del old["nodes"][0]["loc_page"]
+        del old["nodes"][0]["loc_para"]
+        legacy = GraphUnit.from_dict(old)
+        assert legacy.nodes[0].loc_page is None
+        assert legacy.nodes[0].loc_para is None
         assert again.usage.prompt_tokens == 1
         assert again.usage.completion_tokens == 2
 
@@ -299,6 +356,8 @@ class Test视觉抽取:
             b"\xff\xd8fake-jpeg", mime="image/jpeg", title="思维导图"
         )
         assert len(gu.nodes) == 1
+        assert gu.nodes[0].loc_page == 0  # 视觉通道没有文本层，退回篇级页号
+        assert gu.nodes[0].loc_para is None
         assert gu.usage.prompt_tokens == 300
 
         first = p.calls[0][-1]

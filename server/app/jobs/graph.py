@@ -390,7 +390,11 @@ class GraphEngine:
                 )
                 return
             coro = active.extractor.extract_async(
-                text, title=unit.title, loc_page=unit.zh_page or unit.page
+                text,
+                title=unit.title,
+                loc_page=unit.zh_page or unit.page,
+                # 带坐标的正文只在核对阶段用，提示词仍只拿 text（模型碰不到坐标）。
+                blocks=unit.source_blocks,
             )
 
         try:

@@ -38,7 +38,7 @@ from app.llm.base import Usage
 from app.llm.pricing import estimate_cost
 from app.parse import blocks as B
 from app.parse import parse_document
-from app.parse.base import ParsedDoc, ParseError
+from app.parse.base import ParsedDoc, ParseError, TextBlock
 from app.parse.raster import IMAGE_EXTENSIONS, pdf_page_count
 from app.persist import SaveOutcome, SaveResult, save_piece
 from app.storage.local import get_storage
@@ -69,6 +69,9 @@ class Unit:
     #: **不进 to_json** —— 它是加工用的中间索引，不参与 checkpoint 键，
     #: 序列化进 checkpoint 只会让每次解析多写几十 KB。
     zh_blocks: list[int] | None = None
+    #: 本篇正文对应的原文本版面块（图谱项目引文定位用，来源 ParsedDoc.blocks）。
+    #: 同样不进 checkpoint —— 下次加工会重新解析文件得到。视觉单元为 None。
+    source_blocks: list[TextBlock] | None = None
     #: 视觉单元：图片文件的磁盘路径，或扫描件 PDF 的路径。
     #: ``image_page`` 为 ``None`` 表示 ``image_path`` 本身是图片；否则是 PDF 的
     #: 0 起页号，加工时按页光栅化。两者都不进 checkpoint（路径可重算）。
@@ -244,7 +247,8 @@ def build_plan(db: Session, file_row: File) -> Plan:
             )
         units = vision_units if vision_units is not None else _image_units(doc, stem)
     elif is_graph:
-        units = _graph_units(doc.raw_text(), stem)
+        # 带坐标的正文一起传给单元：提示词仍只用纯文本，坐标只在引文核对时回填。
+        units = _graph_units(doc.raw_text(), stem, blocks=doc.blocks)
     else:
         pieces = B.to_pieces(B.scan(doc.blocks))
         units = [
@@ -269,28 +273,92 @@ def build_plan(db: Session, file_row: File) -> Plan:
 _GRAPH_HEADING = re.compile(r"^={3,}\s*(.*?)\s*={3,}\s*$", re.MULTILINE)
 
 
-def _graph_units(text: str, default_title: str) -> list[Unit]:
+def _graph_units(
+    text: str, default_title: str, *, blocks: list[TextBlock] | None = None
+) -> list[Unit]:
     """图谱项目：按 ``===== 标题 =====`` 分节，每节一个加工单元。
 
     图谱是「一篇 → 一次 LLM 调用 → 合并入库」，节标题既当单元标题（同时供
     F12 按标题/文件名匹配分类规则），又控制单次 prompt 规模。没有分节标题时
     整篇作一个单元 —— 单文件单任务的最小可用形态。
+
+    ``blocks`` 与 ``text``（即 ``ParsedDoc.raw_text()``）同源，按字符偏移切给
+    每个单元：模型只看 ``Unit.zh`` 这段纯文本，引文核对阶段用 ``source_blocks``
+    把命中块换成真实的 0 起页号与块序号。
     """
     spans = list(_GRAPH_HEADING.finditer(text))
+    block_spans = _graph_block_spans(blocks)
     units: list[Unit] = []
+
+    def add_unit(title: str, raw: str, start: int, end: int) -> None:
+        body = raw.strip()
+        if not body:
+            return
+        lead = len(raw) - len(raw.lstrip())
+        trail = len(raw) - len(raw.rstrip())
+        source_blocks = _slice_graph_blocks(block_spans, start + lead, end - trail)
+        page = source_blocks[0].page if source_blocks else 0
+        units.append(
+            Unit(
+                index=len(units),
+                title=title,
+                zh=body,
+                en="",
+                page=page,
+                zh_page=page,
+                source_blocks=source_blocks or None,
+            )
+        )
+
     if not spans:
-        body = text.strip()
-        if body:
-            units.append(Unit(index=0, title=default_title, zh=body, en="", page=0))
+        add_unit(default_title, text, 0, len(text))
         return units
     for i, m in enumerate(spans):
         end = spans[i + 1].start() if i + 1 < len(spans) else len(text)
-        body = text[m.end() : end].strip()
-        if not body:
-            continue
         title = m.group(1).strip() or f"片段{len(units) + 1}"
-        units.append(Unit(index=len(units), title=title, zh=body, en="", page=0))
+        add_unit(title, text[m.end() : end], m.end(), end)
     return units
+
+
+def _graph_block_spans(blocks: list[TextBlock] | None) -> list[tuple[int, int, TextBlock]]:
+    """复原 ``raw_text()`` 里每个块的 ``[start, end)`` 字符偏移。
+
+    ``raw_text()`` 是 ``"\\n".join(b.text for b in blocks if kind != watermark)``，
+    所以块的起点是上一块末尾加一个换行符。watermark 块不进正文，偏移里也跳过。
+    """
+    if not blocks:
+        return []
+    out: list[tuple[int, int, TextBlock]] = []
+    pos = 0
+    for b in blocks:
+        if b.kind == "watermark":
+            continue
+        end = pos + len(b.text)
+        out.append((pos, end, b))
+        pos = end + 1
+    return out
+
+
+def _slice_graph_blocks(
+    block_spans: list[tuple[int, int, TextBlock]], start: int, end: int
+) -> list[TextBlock]:
+    """取与 ``[start, end)`` 相交的块，按单元边界裁切文本、保留页号/块序号。"""
+    out: list[TextBlock] = []
+    for bs, be, b in block_spans:
+        lo, hi = max(bs, start), min(be, end)
+        if lo >= hi:
+            continue
+        # 块内偏移 = raw_text 全局偏移 - 块起点
+        out.append(
+            TextBlock(
+                text=b.text[max(0, lo - bs) : min(len(b.text), hi - bs)],
+                page=b.page,
+                order=b.order,
+                kind=b.kind,
+                zh_ratio=b.zh_ratio,
+            )
+        )
+    return out
 
 
 def _image_units(doc: ParsedDoc, title: str) -> list[Unit]:

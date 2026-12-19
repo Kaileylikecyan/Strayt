@@ -58,6 +58,7 @@ def _draft_builder():
                 summary="水网是城市命脉",
                 quote="城市的淋巴系统和命脉，就是密布的水网。",
                 loc_page=4,
+                loc_para=2,
                 category_key="c000",
                 links=[("u000:n01", "同属城市结构")],
             ),
@@ -86,10 +87,15 @@ def test_should_insert_all_rows(db_and_pid):
     assert len(nodes) == 2
     assert nodes[0].category_id
     assert nodes[0].mastery  # 默认值存在
-    quotes = s.scalars(select(CardQuote).where(CardQuote.node_id.in_([n.id for n in nodes]))).all()
+    quotes = {
+        q.node_id: q
+        for q in s.scalars(select(CardQuote).where(CardQuote.node_id.in_([n.id for n in nodes])))
+    }
+    by_name = {n.name: n for n in nodes}
     assert len(quotes) == 2
-    assert quotes[0].page == 4  # 篇起始页
-    assert quotes[0].para is None
+    assert quotes[by_name["水网"].id].page == 4
+    assert quotes[by_name["水网"].id].para == 2  # 引文命中块的段号落库
+    assert quotes[by_name["航运"].id].para is None  # 老草稿 / 视觉通道留空
     assert s.scalars(select(Edge).where(Edge.project_id == pid)).one().from_node != None  # noqa: E711
 
 

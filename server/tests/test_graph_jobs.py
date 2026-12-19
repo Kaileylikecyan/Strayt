@@ -75,7 +75,9 @@ class FakeExtractor:
         self.calls: list[str] = []
         self.image_calls: list[tuple[int, str]] = []
 
-    async def extract_async(self, text: str, *, title: str, loc_page: int) -> GraphUnit:
+    async def extract_async(
+        self, text: str, *, title: str, loc_page: int, blocks=None
+    ) -> GraphUnit:
         self.calls.append(title)
         if self.raises is not None:
             raise self.raises

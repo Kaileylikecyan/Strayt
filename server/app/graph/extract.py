@@ -35,6 +35,7 @@ from app.llm.base import (
     Usage,
 )
 from app.llm.pricing import estimate_cost, estimate_tokens_messages
+from app.parse.base import TextBlock
 
 #: 一篇正文最多抽几个知识点。一般资料一篇 3~15 个足够，给 40 是防御模型话痨。
 MAX_NODES_PER_UNIT = 40
@@ -167,6 +168,10 @@ class GraphNodeDraft:
     summary: str
     quote: str
     links: list[tuple[int, str]] = field(default_factory=list)
+    #: 引文在本篇里命中的坐标（0 起页号 / 0 起版面块序号）。没有文本层
+    #: （视觉通道）或引文跨块无法定位时为 None，前端据此降级显示篇级页号。
+    loc_page: int | None = None
+    loc_para: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -176,6 +181,8 @@ class GraphNodeDraft:
             "summary": self.summary,
             "quote": self.quote,
             "links": [{"index": i, "reason": r} for i, r in self.links],
+            "loc_page": self.loc_page,
+            "loc_para": self.loc_para,
         }
 
     @classmethod
@@ -192,6 +199,9 @@ class GraphNodeDraft:
             summary=str(data.get("summary", "")),
             quote=str(data.get("quote", "")),
             links=links,
+            # 旧草稿没有这两个键：留 None，预览与确认照常走，只是没有块级定位。
+            loc_page=_opt_int(data.get("loc_page")),
+            loc_para=_opt_int(data.get("loc_para")),
         )
 
 
@@ -250,8 +260,20 @@ class GraphExtractor:
         self.budget_cny = budget_cny
         self.max_retries = max_retries
 
-    async def extract_async(self, text: str, *, title: str, loc_page: int) -> GraphUnit:
-        """抽取一篇。失败抛 ``GraphError`` / ``LLMError``。"""
+    async def extract_async(
+        self,
+        text: str,
+        *,
+        title: str,
+        loc_page: int,
+        blocks: list[TextBlock] | None = None,
+    ) -> GraphUnit:
+        """抽取一篇。失败抛 ``GraphError`` / ``LLMError``。
+
+        ``blocks`` 是 ``text`` 对应的原文本版面块，**只用于引文命中后的坐标
+        回填**（页号 / 块序号）；提示词仍然只拼纯文本，模型碰不到坐标。
+        不传 ``blocks`` 时行为与旧版一致（篇级 ``loc_page``，段号留空）。
+        """
         paragraphs = _split_paragraphs(text)
         if not paragraphs:
             raise GraphError("empty", f"正文为空：{title}")
@@ -262,7 +284,14 @@ class GraphExtractor:
         spent = _Spend()
         raw = await self._ask_model(prompt, spent)
         data = parse_json(raw.text)
-        return _validate(data, title=title, loc_page=loc_page, source=text, usage=spent.to_usage())
+        return _validate(
+            data,
+            title=title,
+            loc_page=loc_page,
+            source=text,
+            blocks=blocks,
+            usage=spent.to_usage(),
+        )
 
     async def extract_image_async(
         self, image: bytes, *, mime: str, title: str, loc_page: int = 0
@@ -404,13 +433,23 @@ def _fold_all(s: str) -> str:
 
 
 def _validate(
-    data: dict, *, title: str, loc_page: int, source: str | None, usage: Usage
+    data: dict,
+    *,
+    title: str,
+    loc_page: int,
+    source: str | None,
+    usage: Usage,
+    blocks: list[TextBlock] | None = None,
 ) -> GraphUnit:
     """把模型 JSON 校验成 ``GraphUnit``。
 
     校验是**放映灯**：逐字引文必须能在原文里找到；找不到的节点丢弃并留告警。
     ``source=None`` 表示视觉抽取（图片没有可核对的文本层），此时只要求引文
     非空，不做逐字比对。
+
+    ``blocks`` 只在核对**通过后**用来回填坐标：命中哪一块就记哪一块的页号与
+    块序号；定位不到就退回篇级 ``loc_page``、段号留空。它不改变任何节点
+    的取舍 —— 绝不为「凑到坐标」放宽引文核对（RTM 缺口 2 的教训）。
 
     返回节点数可能少于模型给的，也可能为 0 —— 上层（加工任务）据此走
     「节点全丢 → 本篇失败可续跑」。
@@ -463,6 +502,7 @@ def _validate(
             warnings.append(f"「{name[:20]}」的引文未能在原文中找到，已弃掉该节点")
             dropped.append(f"#{raw_idx} 引文对不上原文")
             continue
+        hit = _locate_quote(quote, blocks)
         if len(quote) > MAX_QUOTE_CHARS:
             warnings.append(f"「{name[:20]}」引文超长，截断为 {MAX_QUOTE_CHARS} 字")
             quote = quote[:MAX_QUOTE_CHARS]
@@ -475,7 +515,13 @@ def _validate(
         raw_to_final[raw_idx] = len(nodes)
         nodes.append(
             GraphNodeDraft(
-                name=name, weight=weight, category_index=cat_idx, summary=summary, quote=quote
+                name=name,
+                weight=weight,
+                category_index=cat_idx,
+                summary=summary,
+                quote=quote,
+                loc_page=hit[0] if hit is not None else loc_page,
+                loc_para=hit[1] if hit is not None else None,
             )
         )
 
@@ -542,6 +588,16 @@ def _clamp_weight(v: Any) -> int:
     return 2 if w not in (1, 3) else w
 
 
+def _opt_int(v: Any) -> int | None:
+    """草稿里的可选坐标：缺失/坏值退化为 None，不能让旧草稿打不开。"""
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _clean_links(
     raw: Any,
     *,
@@ -579,6 +635,32 @@ def _in_source(quote: str, source: str) -> bool:
     if _fold_ws(quote) in src:
         return True
     return _fold_all(quote) in _fold_all(source)
+
+
+def _locate_quote(quote: str, blocks: list[TextBlock] | None) -> tuple[int, int] | None:
+    """引文命中的 ``(页号, 块序号)``，都是 0 起；找不到返回 None。
+
+    逐块折叠再拼接，同时维护「折叠后每个字符属于哪一块」的映射：既保留
+    ``_fold_all`` 的全角/半角归一化（OCR 引文常靠这层才对得上），又能把
+    跨块的引文归到**起始块**。宁可返回 None 降级成篇级页号，也不猜坐标。
+    """
+    if not blocks:
+        return None
+    for fold in (_fold_ws, _fold_all):
+        needle = fold(quote)
+        if not needle:
+            continue
+        parts: list[str] = []
+        owner: list[int] = []
+        for i, b in enumerate(blocks):
+            folded = fold(b.text)
+            parts.append(folded)
+            owner.extend([i] * len(folded))
+        pos = "".join(parts).find(needle)
+        if pos >= 0 and pos < len(owner):
+            idx = owner[pos]
+            return blocks[idx].page, idx
+    return None
 
 
 #: 包 JSON 的 fenced block、前后解释文字都兼容。
