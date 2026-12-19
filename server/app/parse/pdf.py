@@ -112,7 +112,80 @@ class PdfParser(Parser):
         for b in blocks:
             b.zh_ratio = annotate(b.text)
 
+        # C-2：用 pypdfium2 给每个块补真实版面坐标与页内块序号。
+        # 这是尽力而为的增强 —— 定位不到只留 None，不影响原有提取链路。
+        _attach_bboxes(path, blocks)
+
         return ParsedDoc(channel="text", page_count=page_count, blocks=blocks, warnings=warnings)
+
+
+def _attach_bboxes(path: Path, blocks: list[TextBlock]) -> None:
+    """用 pypdfium2 给块补 ``block_no`` 与 ``bbox``（原地修改，尽力而为）。
+
+    背景：pypdf 的 ``extract_text`` 不返回坐标，但 pypdfium2 能按文本反查
+    （``get_textpage().search()`` 返回字符索引，再用 ``get_charbox`` 取框）。
+    对每个块取首行做定位 —— 首行通常够独特；命中不到就留 None，绝不猜坐标。
+
+    ``block_no`` 是页内 0 起序号（按块的文档顺序），与 ``order`` 文档级序号区分。
+    这两项都只用于出处回看，不参与对齐/抽取，因此即使 pypdfium2 不可用
+    （依赖缺失、PDF 损坏）也只是静默跳过，不影响主链路。
+    """
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:  # pragma: no cover - 依赖在 pyproject 里，缺失属部署问题
+        return
+
+    try:
+        pdf = pdfium.PdfDocument(str(path))
+    except Exception:
+        return  # 主链路已用 pypdf 成功打开，这里打不开就跳过增强
+
+    # 按页缓存 textpage（281 块的样板 PDF 不能每块重建），并给每页一个搜索
+    # 游标：同名 token（如多个 "No.1"）依次命中不同位置，而不是都落第一个。
+    tps: dict[int, tuple] = {}
+    cursors: dict[int, int] = {}
+    per_page: dict[int, int] = {}
+    try:
+        for b in blocks:
+            seq = per_page.get(b.page, 0)
+            b.block_no = seq
+            per_page[b.page] = seq + 1
+
+            # 用首行的**首个 token** 定位，不用整行：列优先表格在 pdfium 里
+            # 是按列存储的，「岛名 面积」这个视觉行不是连续文本，search 整行会
+            # 落空；而单个 token（岛名）是独立可搜的。
+            first_line = b.text.split("\n", 1)[0].strip()
+            token = first_line.split(" ", 1)[0] if first_line else ""
+            if len(token) < 2:
+                continue
+            try:
+                if b.page not in tps:
+                    page = pdf[b.page]
+                    tps[b.page] = (page, page.get_textpage())
+                page, tp = tps[b.page]
+                hit = tp.search(token, index=cursors.get(b.page, 0)).get_next()
+                if hit is None:
+                    continue
+                idx, count = hit
+                cursors[b.page] = idx + count
+                boxes = [tp.get_charbox(idx + k) for k in range(count)]
+                boxes = [box for box in boxes if box]
+                if not boxes:
+                    continue
+                b.bbox = (
+                    min(box[0] for box in boxes),
+                    min(box[1] for box in boxes),
+                    max(box[2] for box in boxes),
+                    max(box[3] for box in boxes),
+                )
+            except Exception:
+                # 单块定位失败不拖垮整份：bbox 留 None 即可。
+                continue
+    finally:
+        for _page, tp in tps.values():
+            tp.close()
+            _page.close()
+        pdf.close()
 
 
 def _strip_edge_noise(text: str) -> str:
@@ -186,6 +259,19 @@ def _drop_junk(groups: list[list[Line]]) -> tuple[list[list[Line]], int]:
     return kept, dropped
 
 
+_MULTISPACE = re.compile(r" {2,}")
+
+
+def _tidy_layout(text: str) -> str:
+    """压缩 layout 模式的列对齐空格：连续 ≥2 个空格 → 1 个。
+
+    layout 用空格模拟 x 坐标，列间距往往是几十个空格；这里压成单空格，让
+    「岛名<20 空格>面积」回到「岛名 面积」。不动换行（视觉行边界要保留），
+    也不做分栏猜测 —— 那属于 C-3 明确禁止的「硬拆」。
+    """
+    return "\n".join(_MULTISPACE.sub(" ", line) for line in text.split("\n"))
+
+
 def _hybrid_page(page) -> tuple[list[str], list[str]]:
     """单页混合提取。返回 ``(段落文本列表, warnings)``。"""
     raw_groups, warnings = _layout_groups(page)
@@ -200,16 +286,17 @@ def _hybrid_page(page) -> tuple[list[str], list[str]]:
         plain_text = page.extract_text() or ""
     except Exception as e:
         warnings.append(f"plain 提取失败，全页退回 layout：{e}")
-        return ["\n".join(ln.text for ln in g) for g in groups], warnings
+        return [_tidy_layout("\n".join(ln.text for ln in g)) for g in groups], warnings
 
     plain_lines = plain_text.split("\n")
     if not plain_text.strip():
         warnings.append("plain 为空，全页退回 layout（英文空格会重复）")
-        return ["\n".join(ln.text for ln in g) for g in groups], warnings
+        return [_tidy_layout("\n".join(ln.text for ln in g)) for g in groups], warnings
 
     paras: list[str] = []
     pi = 0  # plain 游标
     matched = 0
+    fallback = 0
 
     for grp in groups:
         want = min(sum(len(_norm(ln.text)) for ln in grp), _MAX_PARA_CHARS)
@@ -218,8 +305,12 @@ def _hybrid_page(page) -> tuple[list[str], list[str]]:
         j = _find_start(plain_lines, pi, start_norm)
         if j is None:
             # 降级：这一段用 layout 文本。宁可空格多一点，也不能丢内容。
-            paras.append("\n".join(ln.text for ln in grp))
-            warnings.append("段落起点匹配失败，该段退回 layout")
+            # 列优先的多栏表格（先画完第一列再画第二列）在这里会**每段**匹配
+            # 失败：plain 按列排序、layout 按视觉行排序，两者的段落起点对不上。
+            # 压缩 layout 的对齐空格，让「岛名    面积」回到「岛名 面积」——
+            # 引文核对走的是同一份文本，压缩不影响逐字命中。
+            paras.append(_tidy_layout("\n".join(ln.text for ln in grp)))
+            fallback += 1
             continue
 
         # 逐行吃 plain，直到累计归一化长度追平整组
@@ -239,7 +330,16 @@ def _hybrid_page(page) -> tuple[list[str], list[str]]:
         matched += 1
         pi = k
 
+    # warning 聚合：列优先表格会产生 N 条「段落起点匹配失败」，淹没真正的问题。
+    # 整页只留一条，并点明可能的多栏/表格成因（C-3：标记而非硬拆）。
     if matched == 0:
-        warnings.append("所有段落都匹配失败，全页退回 layout")
+        warnings.append(
+            f"全页 {fallback} 段按 layout 视觉行还原，plain 与 layout 顺序不一致"
+            "（疑似多栏/表格页，已压缩列间距；未做分栏硬拆）"
+        )
+    elif fallback:
+        warnings.append(
+            f"{fallback} 段退回 layout 并压缩列间距（plain 匹配失败，疑似多栏/表格局部）"
+        )
 
     return paras, warnings

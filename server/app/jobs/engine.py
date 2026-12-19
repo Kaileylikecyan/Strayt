@@ -38,7 +38,7 @@ from app.llm.base import Usage
 from app.llm.pricing import estimate_cost
 from app.parse import blocks as B
 from app.parse import parse_document
-from app.parse.base import ParsedDoc, ParseError, TextBlock
+from app.parse.base import PARSER_VERSION, ParsedDoc, ParseError, TextBlock
 from app.parse.raster import IMAGE_EXTENSIONS, pdf_page_count
 from app.persist import SaveOutcome, SaveResult, save_piece
 from app.storage.local import get_storage
@@ -107,7 +107,7 @@ class Plan:
 
     file_id: str
     units: list[Unit] = field(default_factory=list)
-    parser_version: str = "1"
+    parser_version: str = PARSER_VERSION
 
     def to_json(self) -> list[dict[str, Any]]:
         return [u.to_json() for u in self.units]
@@ -356,6 +356,8 @@ def _slice_graph_blocks(
                 order=b.order,
                 kind=b.kind,
                 zh_ratio=b.zh_ratio,
+                block_no=b.block_no,
+                bbox=b.bbox,
             )
         )
     return out

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from app.parse import blocks as B
@@ -604,3 +605,98 @@ class TestGraphUnits:
         units = _graph_units("\n".join(b.text for b in blocks), "x", blocks=blocks)
         assert len(units) == 1
         assert [b.page for b in units[0].source_blocks] == [1, 1]
+
+
+# --------------------------------------------------------------------------
+# C 主题：多栏/表格版面的坐标与视觉行还原
+# --------------------------------------------------------------------------
+def _make_column_major_pdf(path: Path, cols: list[list[str]], xs: list[int]) -> None:
+    """手工造一个「列优先内容流」的 PDF：先画完第一列所有行，再第二列。
+
+    真实 PDF 表格常按列写内容流，pypdf 的 plain 模式会照内容流顺序输出
+    （岛名全列完再面积列），而 layout 模式按视觉位置还原成「岛名 面积」同行。
+    这是 C-3 测试要复现的拍平形态。用标准 Helvetica，不依赖中文字体。
+    """
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    parts: list[str] = []
+    for x, col in zip(xs, cols, strict=True):
+        for r, text in enumerate(col):
+            y = 760 - r * 24
+            parts.append(f"BT /F1 10 Tf 1 0 0 1 {x} {y} Tm ({text}) Tj ET")
+    stream = DecodedStreamObject()
+    stream.set_data("\n".join(parts).encode("latin-1"))
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+    )
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    with path.open("wb") as f:
+        writer.write(f)
+
+
+class TestMultiColumnLayout:
+    """C-1/C-2/C-3：三栏表格按视觉行还原 + 坐标字段 + warning 聚合。"""
+
+    COLS: ClassVar[list[list[str]]] = [
+        ["Chongming", "Changxing", "Hengsha", "Putuo", "Dongtan"],
+        ["1267", "88", "11", "8", "5"],
+        ["No.1", "No.2", "No.3", "No.4", "No.5"],
+    ]
+
+    @pytest.fixture
+    def doc(self, tmp_path):
+        from app.parse.pdf import PdfParser
+
+        path = tmp_path / "3col.pdf"
+        _make_column_major_pdf(path, self.COLS, [60, 260, 460])
+        return PdfParser().parse(path), path
+
+    def test_列优先表格按视觉行还原不跨栏(self, doc):
+        """岛名 面积 排名 必须回到同一行，不能拍成三列后又串行。"""
+        parsed, _ = doc
+        text = parsed.raw_text()
+        for r in range(5):
+            assert f"{self.COLS[0][r]} {self.COLS[1][r]} {self.COLS[2][r]}" in text
+
+    def test_对齐空格被压缩(self, doc):
+        parsed, _ = doc
+        assert not any(re.search(r"\S {2,}\S", b.text) for b in parsed.blocks)
+
+    def test_warning聚合为一条(self, doc):
+        """列优先表格曾产生 6 条「段落起点匹配失败」淹没真问题，现在整页 1 条。"""
+        parsed, _ = doc
+        assert len(parsed.warnings) == 1
+        assert "疑似多栏/表格" in parsed.warnings[0]
+
+    def test_块带block_no与bbox(self, doc):
+        """C-1/C-2：每块有页内块序号与真实坐标。"""
+        parsed, _ = doc
+        assert [b.block_no for b in parsed.blocks] == list(range(len(parsed.blocks)))
+        assert all(b.bbox is not None for b in parsed.blocks)
+        for b in parsed.blocks:
+            left, bottom, right, top = b.bbox
+            assert right > left and top > bottom
+
+    def test_bbox落pages_json(self, doc):
+        parsed, _ = doc
+        pages = parsed.to_pages_json()
+        assert pages[0]["page"] == 0
+        first = pages[0]["blocks"][0]
+        assert first["block_no"] == 0
+        assert "bbox" in first and len(first["bbox"]) == 4
+
+    def test_解析器版本已bump(self, doc):
+        from app.parse.base import PARSER_VERSION
+
+        parsed, _ = doc
+        assert parsed.parser_version == PARSER_VERSION == "2"
