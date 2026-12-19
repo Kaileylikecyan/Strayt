@@ -57,6 +57,21 @@ class Settings(BaseSettings):
     # 备份保留天数（app/scripts/backup.py 轮转用）
     backup_retention_days: int = 14
 
+    # ---- 可选外部解析引擎 MinerU（迁移计划 C-5～C-8）----
+    # 默认关闭。MinerU 是外部工具，不进核心依赖；只有扫描件 PDF 才会尝试调用，
+    # 失败只记 warning 并回退现有视觉通道，绝不静默上传文件到任何服务。
+    mineru_enabled: bool = False
+    # 命令行模板，占位符：{input} 原件路径、{output} 输出目录、{tier} 下面的档位。
+    # 用 shlex 分词后再替换占位符，所以路径含空格也安全。
+    # 想用别的前端（如 `mineru parse ... --json`）只需改这一项，无需改代码。
+    mineru_command: str = "mineru -p {input} -o {output}"
+    # 档位标签，替换命令模板里的 {tier}；不同 MinerU 版本对应参数不同，
+    # 需要时把它写进 mineru_command（例如 `--tier {tier}`）。
+    mineru_tier: str = "basic"
+    # 子进程超时（秒）。首次解析要下载模型（~0.8–2GB），给足余量；
+    # 超时按失败处理并回退，不拖死后台任务。
+    mineru_timeout: int = 600
+
     # ---- 加工 ----
     # 单个 job 的工作线程数上限
     job_max_workers: int = 2

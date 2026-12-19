@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
 from typing import ClassVar
 
@@ -700,3 +702,188 @@ class TestMultiColumnLayout:
 
         parsed, _ = doc
         assert parsed.parser_version == PARSER_VERSION == "2"
+
+
+# --------------------------------------------------------------------------
+# C 主题阶段 2：可选 MinerU 外部引擎（不跑真 mineru，全部 mock 子进程）
+# --------------------------------------------------------------------------
+class _FakeMineruSettings:
+    """只暴露 MineruParser 会读的四个配置项，避免碰真实 .env。"""
+
+    mineru_enabled = True
+    mineru_command = "mineru -p {input} -o {output} --tier {tier}"
+    mineru_tier = "basic"
+    mineru_timeout = 5
+
+
+def _fake_mineru_run(payload, *, returncode: int = 0, stderr: str = ""):
+    """假的子进程：从 argv 里找出输出目录，写一份 JSON 后返回成功。"""
+
+    def _run(cmd, **_kwargs):
+        outdir = Path(cmd[cmd.index("-o") + 1])
+        target = outdir / "scan" / "scan_content_list.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
+
+    return _run
+
+
+class TestMineruParser:
+    """C-5/C-6：MinerU 产物 → TextBlock，失败一律抛 ParseError 交给上层回退。"""
+
+    @pytest.fixture
+    def mock_mineru(self, monkeypatch, tmp_path):
+        import app.parse.mineru as M
+
+        monkeypatch.setattr(M, "get_settings", lambda: _FakeMineruSettings())
+        pdf = tmp_path / "scan.pdf"
+        pdf.write_bytes(b"%PDF-1.4\nscan\n%%EOF\n")
+        return M, pdf, monkeypatch
+
+    def test_content_list回填页号与阅读顺序(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+        payload = [
+            {"type": "text", "page_idx": 0, "text": "第一页正文。"},
+            {"type": "text", "page_idx": 1, "text": "第二页第一行"},
+            {"type": "text", "page_idx": 1, "text": "第二页第二行"},
+        ]
+        mp.setattr(M.subprocess, "run", _fake_mineru_run(payload))
+        doc = M.MineruParser().parse(pdf)
+        assert doc.channel == "text"
+        assert doc.page_count == 2
+        assert [(b.page, b.text, b.order, b.block_no) for b in doc.blocks] == [
+            (0, "第一页正文。", 0, 0),
+            (1, "第二页第一行", 1, 0),
+            (1, "第二页第二行", 2, 1),
+        ]
+        # C-5 只回填 page/order/text，坐标随版本变化，宁缺勿错（不猜 bbox）。
+        assert all(b.bbox is None for b in doc.blocks)
+        assert doc.parser_version == M.MINERU_PARSER_VERSION
+        assert "MinerU" in doc.warnings[0]
+
+    def test_三栏表格按行还原不拍平(self, mock_mineru):
+        """RTM 缺口 2 的原型：三列表格必须回到同一行供引文逐字命中。"""
+        M, pdf, mp = mock_mineru
+        payload = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": (
+                    "<table><tr><td>崇明</td><td>1267</td><td>No.1</td></tr>"
+                    "<tr><td>长兴</td><td>88</td><td>No.2</td></tr></table>"
+                ),
+            }
+        ]
+        mp.setattr(M.subprocess, "run", _fake_mineru_run(payload))
+        doc = M.MineruParser().parse(pdf)
+        assert "崇明 | 1267 | No.1" in doc.blocks[0].text
+        assert "长兴 | 88 | No.2" in doc.blocks[0].text
+
+    def test_页眉页脚页码被丢弃(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+        payload = [
+            {"type": "page_number", "page_idx": 0, "text": "第 5 页"},
+            {"type": "text", "page_idx": 0, "text": "正文"},
+        ]
+        mp.setattr(M.subprocess, "run", _fake_mineru_run(payload))
+        assert [b.text for b in M.MineruParser().parse(pdf).blocks] == ["正文"]
+
+    def test_middle_json兜底(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+
+        def _write_middle(cmd, **_kwargs):
+            outdir = Path(cmd[cmd.index("-o") + 1])
+            target = outdir / "scan" / "scan_middle.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps(
+                    {
+                        "pdf_info": [
+                            {
+                                "page_idx": 2,
+                                "preproc_blocks": [
+                                    {
+                                        "type": "text",
+                                        "lines": [
+                                            {"spans": [{"type": "text", "content": "第三页正文"}]}
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        mp.setattr(M.subprocess, "run", _write_middle)
+        doc = M.MineruParser().parse(pdf)
+        assert [(b.page, b.text) for b in doc.blocks] == [(2, "第三页正文")]
+
+    def test_坏JSON抛ParseError(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+        mp.setattr(M.subprocess, "run", _fake_mineru_run("{not json"))
+        with pytest.raises(ParseError) as exc:
+            M.MineruParser().parse(pdf)
+        assert exc.value.kind == "mineru_bad_json"
+
+    def test_超时抛ParseError(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+
+        def _slow(cmd, **_kwargs):
+            raise subprocess.TimeoutExpired(cmd, 5)
+
+        mp.setattr(M.subprocess, "run", _slow)
+        with pytest.raises(ParseError) as exc:
+            M.MineruParser().parse(pdf)
+        assert exc.value.kind == "mineru_timeout"
+
+    def test_非零退出码抛ParseError(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+        mp.setattr(M.subprocess, "run", _fake_mineru_run([], returncode=2, stderr="model missing"))
+        with pytest.raises(ParseError) as exc:
+            M.MineruParser().parse(pdf)
+        assert exc.value.kind == "mineru_failed"
+        assert "model missing" in exc.value.message
+
+    def test_空结果抛ParseError(self, mock_mineru):
+        M, pdf, mp = mock_mineru
+        mp.setattr(M.subprocess, "run", _fake_mineru_run([]))
+        with pytest.raises(ParseError) as exc:
+            M.MineruParser().parse(pdf)
+        assert exc.value.kind == "mineru_empty"
+
+    def test_命令模板替换占位符且路径含空格不裂开(self):
+        from app.parse.mineru import build_command
+
+        path = Path("/tmp/a b/scan.pdf")
+        outdir = Path("/tmp/o u t")
+        cmd = build_command(
+            'my-mineru parse "{input}" --out "{output}" -t {tier}',
+            path=path,
+            outdir=outdir,
+            tier="basic",
+        )
+        # Path 在 Windows 上会把正斜杠归一成反斜杠，断言用 str(Path) 保持跨平台。
+        assert cmd == [
+            "my-mineru",
+            "parse",
+            str(path),
+            "--out",
+            str(outdir),
+            "-t",
+            "basic",
+        ]
+
+    def test_命令模板缺占位符报配置错(self):
+        from app.parse.mineru import build_command
+
+        with pytest.raises(ParseError) as exc:
+            build_command("mineru --help", path=Path("a.pdf"), outdir=Path("o"), tier="basic")
+        assert exc.value.kind == "mineru_config"

@@ -24,6 +24,14 @@ dependencies = [
     "argon2-cffi>=23",
 ]
 
+[project.optional-dependencies]
+# MinerU 是外部 CLI 工具（许可为 Apache-2.0 + 附加条件，且带 ~0.8–2GB 模型），
+# 不进默认依赖、不复制其代码。这里是可选标记位；安装方式见
+# docs/开源雷达优化迁移计划.md C7：用 `uv tool install mineru` 装到独立工具环境，
+# 再用 STRAYT_MINERU_COMMAND 指到它的可执行文件。留空避免把 torch 等重量级
+# 传递依赖拖进服务端 lockfile。
+mineru = []
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",

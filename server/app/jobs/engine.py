@@ -37,7 +37,7 @@ from app.db.session import SessionLocal
 from app.llm.base import Usage
 from app.llm.pricing import estimate_cost
 from app.parse import blocks as B
-from app.parse import parse_document
+from app.parse import parse_document, try_mineru_pdf
 from app.parse.base import PARSER_VERSION, ParsedDoc, ParseError, TextBlock
 from app.parse.raster import IMAGE_EXTENSIONS, pdf_page_count
 from app.persist import SaveOutcome, SaveResult, save_piece
@@ -194,27 +194,49 @@ def build_plan(db: Session, file_row: File) -> Plan:
 
     stem = Path(file_row.orig_name).stem
     vision_units: list[Unit] | None = None
+    parse_warnings: list[str] = []
+
+    def _try_mineru() -> ParsedDoc | None:
+        """扫描件先试外部 MinerU（默认关闭）；失败只记 warning，返回 None。"""
+        mined = try_mineru_pdf(path)
+        if mined is None:
+            parse_warnings.append("MinerU 未启用或解析失败，已回退视觉通道（原因见服务端日志）")
+        return mined
 
     if file_row.parse_channel == "vision" and ext in IMAGE_EXTENSIONS:
         doc = parse_document(path)
     elif file_row.parse_channel == "vision" and ext == ".pdf":
-        page_count = pdf_page_count(path)
-        doc = ParsedDoc(channel="vision", page_count=page_count)
-        vision_units = _vision_pdf_units(path, page_count, stem)
+        # 上一轮回退过视觉通道的扫描件：启用 MinerU 后仍再试一次，成功就回到
+        # 文本通道，不再依赖视觉模型（也避免 OCR 桥接 txt 的拍平）。
+        mined = _try_mineru()
+        if mined is not None:
+            doc = mined
+            file_row.parse_channel = "text"
+        else:
+            page_count = pdf_page_count(path)
+            doc = ParsedDoc(channel="vision", page_count=page_count)
+            vision_units = _vision_pdf_units(path, page_count, stem)
     else:
         try:
             doc = parse_document(path)
         except ParseError as exc:
             if exc.kind == "scan_needs_vision" and is_graph and ext == ".pdf":
-                # 没有文本层：图谱项目自动改走视觉通道。视觉模型没配置时，
-                # 引擎会在单元边界给出一条可操作的失败原因（见 jobs/graph.py）。
-                page_count = pdf_page_count(path)
-                doc = ParsedDoc(channel="vision", page_count=page_count, warnings=[exc.message])
-                vision_units = _vision_pdf_units(path, page_count, stem)
-                file_row.parse_channel = "vision"
+                mined = _try_mineru()
+                if mined is not None:
+                    # 原始扫描件经 MinerU 还原出版面 → 走文本通道，引文能逐字命中。
+                    doc = mined
+                else:
+                    # 没有文本层且 MinerU 不可用：图谱项目自动改走视觉通道。
+                    # 视觉模型没配置时，引擎会在单元边界给出可操作的失败原因。
+                    page_count = pdf_page_count(path)
+                    doc = ParsedDoc(channel="vision", page_count=page_count, warnings=[exc.message])
+                    vision_units = _vision_pdf_units(path, page_count, stem)
+                    file_row.parse_channel = "vision"
             else:
                 raise
 
+    if parse_warnings:
+        doc.warnings.extend(parse_warnings)
     if doc.channel == "vision" and file_row.parse_channel != "vision":
         file_row.parse_channel = "vision"
 

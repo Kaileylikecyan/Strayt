@@ -1480,6 +1480,7 @@ requires-dist = [
     { name = "sqlalchemy", specifier = ">=2.0.34" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34" },
 ]
+provides-extras = ["mineru"]
 
 [package.metadata.requires-dev]
 dev = [

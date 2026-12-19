@@ -422,6 +422,91 @@ class Test视觉单元:
             assert all(u.image_path == str(pdf) for u in plan.units)
             assert s.get(File, FILE_ID).parse_channel == "vision"
 
+    def test_build_plan_should_use_mineru_for_scanned_pdf(self, rig, tmp_path, monkeypatch):
+        """C-8：启用 MinerU 后扫描件走文本通道，不再依赖 OCR 桥接 txt。"""
+        from app.jobs import graph as G
+        from app.parse.base import ParsedDoc, TextBlock
+
+        pdf = tmp_path / "scan.pdf"
+        pdf.write_bytes(b"%PDF-1.4\nscan\n%%EOF\n")
+
+        def _scan(_path):
+            raise ParseError("scan_needs_vision", "疑似扫描件")
+
+        def _mineru(path):
+            return ParsedDoc(
+                channel="text",
+                page_count=1,
+                blocks=[TextBlock(text="正文", page=0, order=0)],
+                parser_version="mineru-2",
+            )
+
+        monkeypatch.setattr(E, "parse_document", _scan)
+        monkeypatch.setattr(E, "try_mineru_pdf", _mineru)
+        monkeypatch.setattr(E, "pdf_page_count", lambda _p: 3)
+        monkeypatch.setattr(E, "get_storage", lambda: _FakeStorage(pdf))
+        with Session(_engine()) as s:
+            f = s.get(File, FILE_ID)
+            plan = G.build_plan(s, f)
+            s.commit()
+            assert len(plan.units) == 1
+            assert plan.units[0].image_path is None
+            assert [b.text for b in plan.units[0].source_blocks] == ["正文"]
+            assert s.get(File, FILE_ID).parse_channel == "text"
+            rows = list(s.scalars(select(FileParse).where(FileParse.file_id == FILE_ID)))
+            assert rows[-1].channel == "text"
+            assert rows[-1].parser_version == "mineru-2"
+
+    def test_build_plan_should_fallback_when_mineru_fails(self, rig, tmp_path, monkeypatch):
+        """C-6：MinerU 失败只回退视觉通道，绝不把资料判成空内容。"""
+        from app.jobs import graph as G
+
+        pdf = tmp_path / "scan.pdf"
+        pdf.write_bytes(b"%PDF-1.4\nscan\n%%EOF\n")
+
+        def _scan(_path):
+            raise ParseError("scan_needs_vision", "疑似扫描件")
+
+        monkeypatch.setattr(E, "parse_document", _scan)
+        monkeypatch.setattr(E, "try_mineru_pdf", lambda _p: None)
+        monkeypatch.setattr(E, "pdf_page_count", lambda _p: 3)
+        monkeypatch.setattr(E, "get_storage", lambda: _FakeStorage(pdf))
+        with Session(_engine()) as s:
+            f = s.get(File, FILE_ID)
+            plan = G.build_plan(s, f)
+            s.commit()
+            assert [u.image_page for u in plan.units] == [0, 1, 2]
+            assert s.get(File, FILE_ID).parse_channel == "vision"
+
+    def test_build_plan_should_retry_mineru_on_previous_vision_file(
+        self, rig, tmp_path, monkeypatch
+    ):
+        """上一轮回退过视觉的文件，启用 MinerU 后应能回到文本通道。"""
+        from app.jobs import graph as G
+        from app.parse.base import ParsedDoc, TextBlock
+
+        pdf = tmp_path / "scan.pdf"
+        pdf.write_bytes(b"%PDF-1.4\nscan\n%%EOF\n")
+
+        def _mineru(path):
+            return ParsedDoc(
+                channel="text", page_count=1, blocks=[TextBlock(text="补跑正文", page=0, order=0)]
+            )
+
+        monkeypatch.setattr(E, "try_mineru_pdf", _mineru)
+        monkeypatch.setattr(E, "pdf_page_count", lambda _p: 3)
+        monkeypatch.setattr(E, "get_storage", lambda: _FakeStorage(pdf))
+        with Session(_engine()) as s:
+            f = s.get(File, FILE_ID)
+            f.parse_channel = "vision"
+            s.commit()
+            plan = G.build_plan(s, f)
+            s.commit()
+            assert len(plan.units) == 1
+            assert plan.units[0].image_path is None
+            assert [b.text for b in plan.units[0].source_blocks] == ["补跑正文"]
+            assert s.get(File, FILE_ID).parse_channel == "text"
+
 
 class Test模型档案解析:
     def test_should_use_separate_vision_key(self, rig):
