@@ -43,7 +43,7 @@
   ```
   不需要装包（WiX 要从 GitHub 下，本机到 GitHub 时断时续）就加 `-- --no-bundle`。
 - 依赖下载走镜像：npm → `registry.npmmirror.com`，cargo → rsproxy（见 `.cargo/config.toml`），pip → 清华源（uv 已配）
-- ✅ **MinerU 4.5.6 已装在独立 venv `C:\Users\10698\.mineru-venv`**（不污染 `server/.venv`），basic 档 ONNX 模型已缓存在 `~/.cache/modelscope`。`jieba==0.42.1` 只有 sdist、构建触发安全钩子，已直接从 uv 缓存复制纯 Python 包到该 venv。调用需设 `MINERU_MODEL_SOURCE=modelscope`、`STRAYT_MINERU_ENABLED=true`、`STRAYT_MINERU_COMMAND` 指向 `mineru-kit.exe`（模板见 `docs/开源雷达优化迁移计划.md` C7）。实测 108 页无文本层扫描件 252.5s 全本跑通，10 个表格逐行还原
+- ✅ **MinerU 4.5.6 已装在独立 venv `C:\Users\10698\.mineru-venv`**（不污染 `server/.venv`），basic 档 ONNX 模型已缓存在 `~/.cache/modelscope`。`jieba==0.42.1` 只有 sdist、构建触发安全钩子，已直接从 uv 缓存复制纯 Python 包到该 venv。调用需设 `MINERU_MODEL_SOURCE=modelscope`、`STRAYT_MINERU_ENABLED=true`、`STRAYT_MINERU_COMMAND` 指向 `mineru-kit.exe`；启用步骤、配置项与排障见 `docs/MinerU启用说明.md`（设计见 `docs/开源雷达优化迁移计划.md` C7）。实测 108 页无文本层扫描件 252.5s 全本跑通，10 个表格逐行还原
 
 ---
 
