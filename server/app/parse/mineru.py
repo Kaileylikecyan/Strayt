@@ -20,11 +20,12 @@
 - 不猜坐标：MinerU 的 bbox 原点/量纲随版本变化，这里只回填 ``block_no``，
   ``bbox`` 留 None（宁可没有坐标，也不要错坐标）。
 
-**输出格式**：MinerU 版本差异较大，兼容三种常见产物（优先级从高到低）：
+**输出格式**：MinerU 版本差异较大，兼容四种常见产物（优先级从高到低）：
 
 1. ``*_content_list.json`` —— 扁平数组，每项带 ``type`` / ``page_idx`` / ``text``；
 2. ``*_content_list_v2.json`` —— 分页数组，每页一组块，正文藏在 ``content`` 里；
-3. ``*_middle.json`` —— ``pdf_info[].preproc_blocks[].lines[].spans[].content``。
+3. ``*_middle.json`` —— 2.x 的 ``pdf_info[].preproc_blocks[].lines[].spans[].content``；
+4. ``<stem>.json`` —— 4.x 的 ``docvortex.middle``（``pages[].blocks[].content[]``，实测 4.5.6）。
 """
 
 from __future__ import annotations
@@ -107,7 +108,11 @@ def _item_text(item: dict[str, Any]) -> str:
             return "\n".join(str(c) for c in caps if c)
         return str(caps) if caps else ""
     if typ == "table":
-        return _table_to_text(str(item.get("table_body") or ""))
+        body = item.get("table_body")
+        if isinstance(body, str) and body.strip():
+            return _table_to_text(body)
+        # 4.x middle 归一化后表格正文已经是逐行文本，落在 text 里
+        return _v2_text(item)
     text = item.get("text")
     if isinstance(text, str) and text.strip():
         return text
@@ -123,9 +128,44 @@ def _page_of(item: dict[str, Any], fallback: int) -> int:
         return max(0, int(fallback))
 
 
+def _content_text(value: Any) -> str:
+    """递归取出 4.x middle JSON 的 ``blocks[].content`` 文本 / 表格 HTML。"""
+    if isinstance(value, str):
+        return _table_to_text(value) if "<table" in value.lower() else value
+    if isinstance(value, list):
+        return "\n".join(p for p in (_content_text(x) for x in value) if p)
+    if isinstance(value, dict):
+        typ = str(value.get("type") or "")
+        if typ in _SKIP_TYPES:
+            return ""
+        for key in ("table_body", "html", "text", "content", "markdown"):
+            val = value.get(key)
+            if val is not None:
+                got = _content_text(val)
+                if got:
+                    return got
+    return ""
+
+
 def _middle_items(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """从 middle.json 的 ``pdf_info`` 展平出带 page_idx 的块。"""
+    """展平 middle JSON：兼容 4.x ``docvortex.middle`` 与 2.x ``pdf_info``。"""
     out: list[dict[str, Any]] = []
+    if isinstance(data.get("pages"), list):
+        # 4.x：{"schema": "docvortex.middle", "pages": [{"page_idx": 0, "blocks": [...]}]}
+        for page in data["pages"]:
+            if not isinstance(page, dict):
+                continue
+            page_idx = _page_of(page, 0)
+            for block in page.get("blocks") or []:
+                if not isinstance(block, dict) or str(block.get("type") or "") in _SKIP_TYPES:
+                    continue
+                text = _content_text(block.get("content"))
+                if text:
+                    out.append(
+                        {"type": block.get("type", "text"), "page_idx": page_idx, "text": text}
+                    )
+        return out
+
     for page in data.get("pdf_info") or []:
         if not isinstance(page, dict):
             continue
@@ -185,6 +225,10 @@ def _find_json(outdir: Path) -> Path:
         hits = [p for p in candidates if p.name.lower().endswith(suffix)]
         if hits:
             return sorted(hits)[0]
+    # 4.x `mineru-kit parse -f middle_json` 直接输出 <stem>.json（docvortex.middle）
+    hits = [p for p in candidates if p.parent == outdir]
+    if hits:
+        return sorted(hits)[0]
     raise ParseError("mineru_no_json", "MinerU 完成后未找到 content_list/middle JSON 产物")
 
 
@@ -212,6 +256,8 @@ class MineruParser(Parser):
         settings = get_settings()
         if not path.exists():
             raise ParseError("no_parser", f"文件不存在：{path}")
+        # 子进程 cwd 是临时输出目录，必须把输入路径转绝对路径，否则相对路径找不到文件
+        path = path.resolve()
         with tempfile.TemporaryDirectory(prefix="strayt-mineru-") as tmp:
             outdir = Path(tmp)
             cmd = build_command(

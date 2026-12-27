@@ -236,9 +236,13 @@ client_ts 偏移、按时间排序重放、LWW 冲突移除、error 保留、分
      不在此列**（服务端拿到的是已拍平纯文本、无坐标可依）。
      **2026-12-19 补充（迁移计划 C-5～C-8，阶段 2）**：已接入可选外部引擎 MinerU（默认关闭）。
      重传**原始扫描件**后，`build_plan` 收到 `scan_needs_vision` 时优先调本地 `mineru`，
-     把它的 `content_list.json` 按页/阅读顺序回填 `TextBlock`，表格 HTML 转成 `值 | 值`
-     逐行文本，三栏表格不再拍平，`parser_version = "mineru-2"`；失败只记 warning 回退视觉通道。
-     已拍平的 `daotu.txt` 仍救不了，必须重传原件。详见 `docs/开源雷达优化迁移计划.md` C7。
+     把它的 JSON 产物按页/阅读顺序回填 `TextBlock`，表格转成 `值 | 值` 逐行文本，
+     三栏表格不再拍平，`parser_version = "mineru-2"`；失败只记 warning 回退视觉通道。
+     **2026-12-27 实测**：本机装 MinerU 4.5.6（独立 venv `~/.mineru-venv`，默认命令对齐
+     `mineru-kit parse … -f middle_json --tier {tier}`），对 108 页无文本层扫描件全本跑通
+     （252.5s / 1651 块 / 79709 字 / 10 个表格全部逐行还原），适配层已兼容 4.x
+     `docvortex.middle` 与相对路径输入。已拍平的 `daotu.txt` 仍救不了，必须重传原件；
+     图谱引文命中率对比仍需真 Key 验证。详见 `docs/开源雷达优化迁移计划.md` C7。
    - **修掉的第二个真 bug（全量 41 节才暴露，`app/graph/extract.py`）**：OCR 材料里混进**孤立的
      英文半角引号**，模型照抄进 `quote` 字段却不转义 → 坏 JSON。而重试只回传一句泛泛的「不是合法
      对象」、**且不回填上一次输出**，模型看不到自己错在哪，两次都在同一位炸（文档说会「把上次的

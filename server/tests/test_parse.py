@@ -826,6 +826,95 @@ class TestMineruParser:
         doc = M.MineruParser().parse(pdf)
         assert [(b.page, b.text) for b in doc.blocks] == [(2, "第三页正文")]
 
+    def test_4x_docvortex_middle_json(self, mock_mineru):
+        """实测 MinerU 4.5.6：`<stem>.json` + `pages[].blocks[].content[]`。"""
+        M, pdf, mp = mock_mineru
+
+        def _write_v4(cmd, **_kwargs):
+            outdir = Path(cmd[cmd.index("-o") + 1])
+            target = outdir / "scan.json"
+            target.write_text(
+                json.dumps(
+                    {
+                        "schema": "docvortex.middle",
+                        "schema_version": "2.1",
+                        "pages": [
+                            {
+                                "page_idx": 0,
+                                "blocks": [
+                                    {
+                                        "type": "header",
+                                        "content": [{"type": "text", "content": "页眉"}],
+                                    },
+                                    {
+                                        "type": "page_number",
+                                        "content": [{"type": "text", "content": "3"}],
+                                    },
+                                    {
+                                        "type": "doc_title",
+                                        "content": [{"type": "text", "content": "第一章 华北地区"}],
+                                    },
+                                    {
+                                        "type": "table",
+                                        "content": [
+                                            {
+                                                "type": "table",
+                                                "content": (
+                                                    "<table><tr><td>崇明</td><td>1267</td></tr>"
+                                                    "<tr><td>长兴</td><td>88</td></tr></table>"
+                                                ),
+                                            }
+                                        ],
+                                    },
+                                ],
+                            },
+                            {
+                                "page_idx": 1,
+                                "blocks": [
+                                    {
+                                        "type": "text",
+                                        "content": [{"type": "text", "content": "第二页正文"}],
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        mp.setattr(M.subprocess, "run", _write_v4)
+        doc = M.MineruParser().parse(pdf)
+        assert [(b.page, b.text) for b in doc.blocks] == [
+            (0, "第一章 华北地区"),
+            (0, "崇明 | 1267\n长兴 | 88"),
+            (1, "第二页正文"),
+        ]
+
+    def test_相对路径输入转绝对路径(self, mock_mineru, monkeypatch):
+        M, pdf, mp = mock_mineru
+        seen = {}
+
+        def _capture(cmd, **_kwargs):
+            seen["input"] = cmd[cmd.index("-p") + 1]
+            return _fake_mineru_run([{"type": "text", "page_idx": 0, "text": "正文"}])(
+                cmd, **_kwargs
+            )
+
+        mp.setattr(M.subprocess, "run", _capture)
+        monkeypatch.chdir(pdf.parent)
+        M.MineruParser().parse(Path(pdf.name))
+        assert Path(seen["input"]).is_absolute()
+
+    def test_默认命令模板对齐4x(self):
+        from app.core.config import Settings
+
+        cmd = Settings().mineru_command
+        assert cmd.startswith("mineru-kit parse {input} -o {output}")
+        assert "-f middle_json" in cmd and "--tier {tier}" in cmd
+
     def test_坏JSON抛ParseError(self, mock_mineru):
         M, pdf, mp = mock_mineru
         mp.setattr(M.subprocess, "run", _fake_mineru_run("{not json"))

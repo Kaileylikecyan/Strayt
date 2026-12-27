@@ -18,7 +18,7 @@
 | **`.ps1` 被执行策略拦** | 跑 `.\scripts\check.ps1` 报 `PSSecurityException` | `powershell -ExecutionPolicy Bypass -File .\scripts\check.ps1`（单次，不改策略），或 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
 | **PS 5.1 把无 BOM 的 `.ps1` 按 GBK 解析** | 脚本报"表达式或语句中包含意外的标记"，中文全花屏 | `.ps1` **必须存成带 BOM 的 UTF-8**。用 `[IO.File]::WriteAllText($p, $t, (New-Object Text.UTF8Encoding $true))`，别用 Edit 工具直接写 |
 | **PS 5.1 的 `*>` 会死锁** | `.\scripts\check.ps1 *> log` 跑到某一步永远不返回（原生命令同时大量写 stdout+stderr 时，alembic 就会） | 用文件重定向：<br>`Start-Process powershell -ArgumentList '-File','.\scripts\check.ps1' -RedirectStandardOutput log -NoNewWindow` |
-| **git 的死代理把 cargo 也带偏** | `cargo check` 报 `Failed to connect to index.crates.io:443 over proxy 127.0.0.1`，看着像没网 | 全局 git 代理指向 `http://127.0.0.1:7890`（Clash），端口没开时 cargo 读它。仓库根已有 `.cargo/config.toml` 用 rsproxy 稀疏索引 + `proxy = ""` 兜住。**代理确实要用时**（Clash 开着）删掉那行 `proxy = ""` |
+| **git 的死代理把 cargo 也带偏** | `cargo check` 报 `Failed to connect to index.crates.io:443 over proxy 127.0.0.1`，看着像没网 | 全局 git 代理指向 `http://127.0.0.1:7890`（Clash），端口没开时 cargo 读它。仓库根已有 `.cargo/config.toml` 用 rsproxy 稀疏索引 + `proxy = ""` 兜住。**代理确实要用时**（Clash 开着）删掉那行 `proxy = ""`。`git push` 同样会被这个死代理拦成 `Failed to connect to github.com:443 over proxy 127.0.0.1`，绕过：`env -u HTTP_PROXY -u HTTPS_PROXY git -c http.proxy= -c https.proxy= push origin main` |
 | **缺 Windows SDK 时链接报 `LNK1181: kernel32.lib`** | 看着像 `link.exe` 坏了，其实在 Build Tools 里好好的 —— SDK 的 `um\x64` 不在 `LIB` 里 | 装 SDK：Installer → Build Tools 2022 →「修改」→ 单个组件 → Windows 11 SDK（≥10.0.22621）。验证：`call vcvars64.bat && rustc hello.rs -o hello.exe` |
 | **`tauri build` 报 `Peer disconnected`** | Rust 编译已完成、exe 也出了，但打包阶段从 GitHub 下 WiX 工具链时断 | exe 不受影响，可直接用 `target\release\strayt-desktop.exe`。要安装包就等网络能通 GitHub 重跑，或加 `-- --no-bundle` 只验证编译 |
 | **工具写 stderr 被当成失败** | `$ErrorActionPreference='Stop'` 时，alembic 的 `INFO` 行变 `NativeCommandError`，退出码 0 却报红 | 判成败只看 `$LASTEXITCODE`；调外部命令期间把 `ErrorActionPreference` 降回 `Continue`（`check.ps1` 的 `Invoke-Step` 已这么做） |
@@ -43,6 +43,7 @@
   ```
   不需要装包（WiX 要从 GitHub 下，本机到 GitHub 时断时续）就加 `-- --no-bundle`。
 - 依赖下载走镜像：npm → `registry.npmmirror.com`，cargo → rsproxy（见 `.cargo/config.toml`），pip → 清华源（uv 已配）
+- ✅ **MinerU 4.5.6 已装在独立 venv `C:\Users\10698\.mineru-venv`**（不污染 `server/.venv`），basic 档 ONNX 模型已缓存在 `~/.cache/modelscope`。`jieba==0.42.1` 只有 sdist、构建触发安全钩子，已直接从 uv 缓存复制纯 Python 包到该 venv。调用需设 `MINERU_MODEL_SOURCE=modelscope`、`STRAYT_MINERU_ENABLED=true`、`STRAYT_MINERU_COMMAND` 指向 `mineru-kit.exe`（模板见 `docs/开源雷达优化迁移计划.md` C7）。实测 108 页无文本层扫描件 252.5s 全本跑通，10 个表格逐行还原
 
 ---
 

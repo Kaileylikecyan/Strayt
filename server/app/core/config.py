@@ -63,14 +63,14 @@ class Settings(BaseSettings):
     mineru_enabled: bool = False
     # 命令行模板，占位符：{input} 原件路径、{output} 输出目录、{tier} 下面的档位。
     # 用 shlex 分词后再替换占位符，所以路径含空格也安全。
-    # 想用别的前端（如 `mineru parse ... --json`）只需改这一项，无需改代码。
-    mineru_command: str = "mineru -p {input} -o {output}"
-    # 档位标签，替换命令模板里的 {tier}；不同 MinerU 版本对应参数不同，
-    # 需要时把它写进 mineru_command（例如 `--tier {tier}`）。
+    # 默认按实测的 MinerU 4.5.x 写法（无状态批处理 + middle_json）；
+    # 用 2.x 时改成 `mineru -p {input} -o {output}`，无需改代码。
+    mineru_command: str = "mineru-kit parse {input} -o {output} -f middle_json --tier {tier}"
+    # 档位标签，替换命令模板里的 {tier}；4.x 支持 flash/basic/standard/advanced。
     mineru_tier: str = "basic"
-    # 子进程超时（秒）。首次解析要下载模型（~0.8–2GB），给足余量；
-    # 超时按失败处理并回退，不拖死后台任务。
-    mineru_timeout: int = 600
+    # 子进程超时（秒）。首次解析要下载模型（basic 档约 400MB），108 页扫描件
+    # CPU/集显约需 8–12 分钟；超时按失败处理并回退，不拖死后台任务。
+    mineru_timeout: int = 1200
 
     # ---- 加工 ----
     # 单个 job 的工作线程数上限
